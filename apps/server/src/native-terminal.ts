@@ -163,6 +163,7 @@ export class NativeTerminal {
   private serializer?: InstanceType<typeof serialize.SerializeAddon>;
   // Output that arrived while the screen was being captured for an attach; it follows the capture.
   private pending?: string[];
+  private cancelSnapshot?: () => void;
   private kitty = 0;
   private otherKeys = 0;
   private status?: (activity: TerminalActivity) => void;
@@ -221,6 +222,7 @@ export class NativeTerminal {
     this.process.onExit(({ exitCode }) => {
       this.flush();
       this.exited = true;
+      this.cancelSnapshot?.();
       if (process.platform === 'linux') {
         try {
           process.kill(-this.process.pid, 'SIGKILL');
@@ -293,6 +295,9 @@ export class NativeTerminal {
   // The CLI runs on unwatched: its output only updates the screen model.
   detach() {
     this.attached = false;
+    this.pending = undefined;
+    this.cancelSnapshot?.();
+    this.cancelSnapshot = undefined;
     clearTimeout(this.gatherTimer);
     this.gatherTimer = undefined;
     this.gathered = '';
@@ -309,9 +314,15 @@ export class NativeTerminal {
     if (!screen || this.exited || this.closing) return;
     this.detach();
     this.resize(cols, rows);
-    this.pending = [];
+    const later: string[] = [];
+    this.pending = later;
     // Everything written before this point is in the screen when the callback runs.
-    await new Promise<void>((resolve) => screen.write('', resolve));
+    await new Promise<void>((resolve) => {
+      this.cancelSnapshot = resolve;
+      screen.write('', resolve);
+    });
+    if (this.pending !== later || this.exited || this.closing) return;
+    this.cancelSnapshot = undefined;
     const core = (
       screen as unknown as {
         _core?: {
@@ -327,9 +338,7 @@ export class NativeTerminal {
       (this.kitty ? `\x1b[>${this.kitty}u` : '') +
       (this.otherKeys ? `\x1b[>4;${this.otherKeys}m` : '') +
       (core?.coreService?.isCursorHidden ? '\x1b[?25l' : '');
-    const later = this.pending;
     this.pending = undefined;
-    if (this.exited || this.closing) return;
     this.attached = true;
     this.send(snapshot + later.join(''));
   }

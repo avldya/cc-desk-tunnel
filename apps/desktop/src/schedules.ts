@@ -246,6 +246,7 @@ export function useSchedules(
   const current = useRef({ tasks, progress, send, report, t });
   current.current = { tasks, progress, send, report, t };
   const busy = useRef(false);
+  const sending = useRef(new Set<Progress[string]>());
 
   const record = useCallback((update: (progress: Progress) => Progress) => {
     const next = update(current.current.progress);
@@ -259,6 +260,7 @@ export function useSchedules(
       setFile(text);
       // A file that cannot be read at all changes nothing: the tasks already loaded keep running.
       if (parsed.broken) return;
+      current.current.tasks = parsed.tasks;
       setTasks(parsed.tasks);
       // A task counts from the moment it appears or its rule changes, never from before.
       record((progress) =>
@@ -281,34 +283,53 @@ export function useSchedules(
   }, [t, file]);
   useEffect(() => {
     if (!enabled) return;
+    let active = true;
+    let changed = false;
     void loadFile(current.current.t).then((file) => {
+      if (!active) return;
       setPath(file.path);
-      accept(file.text);
+      if (!changed) accept(file.text);
     });
-    return window.desktop?.onSchedulesChanged(accept);
+    const unsubscribe = window.desktop?.onSchedulesChanged((text) => {
+      changed = true;
+      accept(text);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, [accept, enabled]);
 
   const settle = useCallback(
-    (task: Task, result: Omit<Outcome, 'at'>) => {
+    (task: Task, result: Omit<Outcome, 'at'>, state: Progress[string] | undefined) => {
+      if (!state || current.current.progress[task.id] !== state) return;
       const last = { at: Date.now(), ...result };
       if (last.status !== 'sent') current.current.report?.(task, last);
       record((progress) => ({
         ...progress,
-        [task.id]: { ...progress[task.id]!, base: Date.now(), last },
+        [task.id]: { ...state, base: Date.now(), last },
       }));
     },
     [record],
   );
   const attempt = useCallback(
-    async (task: Task, due: number) => {
+    async (task: Task, due: number, state: Progress[string] | undefined) => {
+      if (!state || sending.current.has(state)) return true;
+      sending.current.add(state);
       try {
         if (!(await current.current.send(task, due))) return false;
-        settle(task, { status: 'sent' });
+        settle(task, { status: 'sent' }, state);
       } catch (error) {
-        settle(task, {
-          status: 'failed',
-          error: error instanceof Error ? error.message : undefined,
-        });
+        settle(
+          task,
+          {
+            status: 'failed',
+            error: error instanceof Error ? error.message : undefined,
+          },
+          state,
+        );
+      } finally {
+        sending.current.delete(state);
       }
       return true;
     },
@@ -316,18 +337,21 @@ export function useSchedules(
   );
   useEffect(() => {
     if (!enabled) return;
+    let active = true;
     const tick = async () => {
       if (busy.current) return;
       busy.current = true;
       try {
         for (const task of current.current.tasks) {
+          if (!active) break;
+          if (!current.current.tasks.includes(task)) continue;
           const state = current.current.progress[task.id];
           if (!task.enabled || !state) continue;
           const due = nextRun(task.schedule, state.base);
           if (due === null || due > Date.now()) continue;
           // While it cannot be sent it is tried again on every tick, until it is too late to be worth it.
-          if (Date.now() - due > grace) settle(task, { status: 'missed', due });
-          else await attempt(task, due);
+          if (Date.now() - due > grace) settle(task, { status: 'missed', due }, state);
+          else await attempt(task, due, state);
         }
       } finally {
         busy.current = false;
@@ -335,7 +359,10 @@ export function useSchedules(
     };
     void tick();
     const timer = setInterval(() => void tick(), 15_000);
-    return () => clearInterval(timer);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
   }, [attempt, settle, enabled]);
 
   const save = useCallback(
@@ -358,7 +385,8 @@ export function useSchedules(
     last: (task) => progress[task.id]?.last,
     save,
     runNow: async (task) => {
-      if (!(await attempt(task, Date.now()))) settle(task, { status: 'blocked' });
+      const state = current.current.progress[task.id];
+      if (!(await attempt(task, Date.now(), state))) settle(task, { status: 'blocked' }, state);
     },
   };
   return result;

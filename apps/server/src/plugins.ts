@@ -136,7 +136,7 @@ export class Plugins {
     this.closed = true;
     this.watcher?.close();
     clearTimeout(this.settle);
-    this.waiting = [];
+    for (const wake of this.waiting.splice(0)) wake();
     for (const child of this.running) stop(child);
   }
   // Whether an event reaches anyone: while none does, none is made.
@@ -335,12 +335,15 @@ export class Plugins {
   }
   // A command runs when fewer than RUNNING do; until then it waits, and when too many wait it is dropped.
   private queue(task: () => Promise<PluginRun>): Promise<PluginRun | undefined> {
+    if (this.closed) return Promise.resolve(undefined);
     if (this.busy < RUNNING) return this.go(task);
     if (this.waiting.length >= WAITING) {
       console.error('Plugins: too many commands waiting, one is dropped');
       return Promise.resolve(undefined);
     }
-    return new Promise((resolve) => this.waiting.push(() => resolve(this.go(task))));
+    return new Promise((resolve) =>
+      this.waiting.push(() => resolve(this.closed ? undefined : this.go(task))),
+    );
   }
   private async go(task: () => Promise<PluginRun>) {
     this.busy++;

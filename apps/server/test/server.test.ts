@@ -14,9 +14,9 @@ import { PROTOCOL_VERSION, serverMessageSchema } from '@cc-desk-tunnel/protocol'
 import type { Project, ServerMessage, Session, SessionEvent } from '@cc-desk-tunnel/protocol';
 import { readIdleCompaction } from '../src/idle-compaction.ts';
 import { quotas } from '../src/claude.ts';
-import { createProxyServer, upgradeHeld } from '../src/server.ts';
+import { createProxyServer, upgradeHeld, type ServerOptions } from '../src/server.ts';
 import { SessionStore } from '../src/store.ts';
-import { serviceVersion } from '../src/updates.ts';
+import { ServiceUpdates, serviceVersion } from '../src/updates.ts';
 import { zhOf } from './fixtures/zh.ts';
 
 const token = 'offline-test-' + randomUUID();
@@ -80,9 +80,14 @@ class Client {
   }
 }
 
-async function fixture(t: TestContext, stepMs = 2, graceMs?: number) {
+async function fixture(
+  t: TestContext,
+  stepMs = 2,
+  graceMs?: number,
+  updates?: ServerOptions['updates'],
+) {
   const directory = mkdtempSync(join(tmpdir(), 'cc-desk-tunnel-test-'));
-  const server = createProxyServer({ token, dataDir: directory, stepMs, graceMs });
+  const server = createProxyServer({ token, dataDir: directory, stepMs, graceMs, updates });
   const url = await server.listen(0);
   const clients: Client[] = [];
   t.after(async () => {
@@ -804,6 +809,49 @@ test('busy sessions, invalid history cursor and stale approval are rejected with
   }
   assert.equal(f.server.store.snapshot(sessionId).events.length, count);
   assert.equal(f.server.store.get(sessionId).session.activeRun!.status, 'awaiting_approval');
+});
+
+test('installing an update blocks a new turn from either button and allows cancellation', async (t) => {
+  let installing = false;
+  t.mock.method(ServiceUpdates.prototype, 'start', () => {});
+  t.mock.getter(ServiceUpdates.prototype, 'installing', () => installing);
+  const f = await fixture(t, 2, 0, { repository: 'test/local', restart() {} });
+  const client = await f.connect();
+  const active = await f.create(client);
+  const idle = await f.create(client);
+  await client.request({ type: 'message.send', sessionId: active, text: 'hold', scenario: 'tool' });
+  const ask = await client.event('approval.requested');
+  assert.ok(ask.type === 'session.event');
+  installing = true;
+  for (const command of [
+    { type: 'message.send', text: 'next', scenario: 'chat' },
+    { type: 'run.continue' },
+  ]) {
+    const result = await client.request({ ...command, sessionId: idle });
+    assert.ok(result.type === 'response' && result.code === 'service_upgrading');
+  }
+  const cancel = await client.request({
+    type: 'run.cancel',
+    sessionId: active,
+    runId: ask.event.runId,
+  });
+  assert.ok(cancel.type === 'response' && cancel.ok);
+  assert.equal(f.server.store.get(idle).session.activeRun, null);
+});
+
+test('an identity repeat stays on the same seat and disconnect removes it', async (t) => {
+  const f = await fixture(t);
+  const observer = await f.connect({ id: randomUUID(), name: 'observer' });
+  const peer = await f.connect();
+  peer.send({ type: 'device', id: device.id });
+  await peer.request({ type: 'presence', sessionId: null });
+  const closed = once(peer.socket, 'close');
+  peer.send({ type: 'device', id: randomUUID() });
+  assert.equal((await closed)[0], 4003);
+  await observer.request({ type: 'presence', sessionId: null });
+  const fresh = await f.connect(observer.computer);
+  const list = await fresh.wait((m) => m.type === 'devices');
+  assert.ok(list.type === 'devices' && list.devices.every((d) => d.id !== device.id));
 });
 
 test('duplicate message and create request IDs survive reconnect without replay', async (t) => {

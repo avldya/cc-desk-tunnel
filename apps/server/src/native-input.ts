@@ -61,7 +61,7 @@ export class NativeInput {
       echoed.user_message_uuids ?? (echoed.user_message_uuid ? [echoed.user_message_uuid] : []);
     for (const id of ids) {
       const pending = this.outstanding.get(id);
-      if (!pending) continue;
+      if (!pending?.delivered) continue;
       if (!pending.received)
         this.emit({ type: 'message.delivery', messageId: id, status: 'received' });
       pending.received = true;

@@ -31,6 +31,9 @@ export function useDrafts() {
   const [drafts, setDrafts] = useState<Drafts>({});
   const latest = useRef(drafts);
   const loaded = useRef(false);
+  // Empty edits count too: a clear while reading must hide an older saved draft.
+  const edits = useRef<Drafts>({});
+  const revisions = useRef(new Map<string, number>());
   const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const flush = useCallback(() => {
     if (pending.current === undefined) return;
@@ -39,12 +42,9 @@ export function useDrafts() {
     store(latest.current);
   }, []);
   const change = useCallback(
-    (update: (drafts: Drafts) => Drafts) => {
-      setDrafts((current) => {
-        const next = clean(update(current));
-        latest.current = next;
-        return next;
-      });
+    (values: Drafts) => {
+      latest.current = clean(values);
+      setDrafts(latest.current);
       // Nothing is written before the saved drafts are read, or they would be replaced by a partial set.
       if (!loaded.current) return;
       clearTimeout(pending.current);
@@ -53,20 +53,34 @@ export function useDrafts() {
     [flush],
   );
   useEffect(() => {
+    let current = true;
     void load().then((saved) => {
+      if (!current) return;
       loaded.current = true;
       // Text typed while the saved drafts were being read wins over what was saved.
-      change((current) => ({ ...saved, ...current }));
+      change({ ...saved, ...edits.current });
+      edits.current = {};
     });
     window.addEventListener('pagehide', flush);
     return () => {
+      current = false;
       window.removeEventListener('pagehide', flush);
       flush();
     };
   }, [change, flush]);
   const setDraft = useCallback(
-    (sessionId: string, text: string) => change((current) => ({ ...current, [sessionId]: text })),
+    (sessionId: string, text: string) => {
+      if (!loaded.current) edits.current[sessionId] = text;
+      revisions.current.set(sessionId, (revisions.current.get(sessionId) ?? 0) + 1);
+      change({ ...latest.current, [sessionId]: text });
+    },
     [change],
   );
-  return [drafts, setDraft] as const;
+  const clearOnSuccess = (sessionId: string) => {
+    const revision = revisions.current.get(sessionId);
+    return () => {
+      if (revisions.current.get(sessionId) === revision) setDraft(sessionId, '');
+    };
+  };
+  return [drafts, setDraft, clearOnSuccess] as const;
 }

@@ -104,7 +104,7 @@ import { Plugins } from './plugins.ts';
 import { inOrder } from './question.ts';
 import { ServiceEvents } from './service-events.ts';
 import { simulate } from './simulation.ts';
-import { SessionStore } from './store.ts';
+import { createInput, SessionStore } from './store.ts';
 import { Throttle } from './throttle.ts';
 import {
   Door,
@@ -157,6 +157,7 @@ type Peer = {
   subscriptions: Set<string>;
   history?: HistoryDelivery;
   responses: Map<string, { command: string; response: Promise<ServerMessage> }>;
+  completedResponses: Set<string>;
 };
 // A run belongs to the computer its session is on, not to the connection that started it: connections come
 // and go with the network, and the CLI goes on working here meanwhile. `connectionId` only names the one that
@@ -359,6 +360,8 @@ export function createProxyServer(options: ServerOptions) {
   armCompactions();
   const graceMs = options.graceMs ?? (options.claude ? 300_000 : 0);
   let login: Login | undefined;
+  let loggingOut = false;
+  let nativeAccount: Promise<typeof import('./native-account.ts')> | undefined;
   // Each run or terminal is a CLI process that keeps some 250 MB; more of them than the memory holds would
   // take the machine down, and every one of them with it.
   const capacity =
@@ -669,9 +672,18 @@ export function createProxyServer(options: ServerOptions) {
     if (options.claude && runs.size + terminals.size >= capacity)
       throw new DomainError('capacity', phrase('service:capacity', { count: capacity }));
   }
+  function assertNativeStart() {
+    if (updates?.installing)
+      throw new DomainError('service_upgrading', phrase('service:update.upgrading'));
+    if (login || loggingOut)
+      throw new DomainError('native_busy', phrase('service:account.changing'));
+  }
   function track(task: Promise<unknown>, group = tasks) {
-    group.add(task);
-    void task.finally(() => group.delete(task));
+    const settled = task.catch(() => {
+      if (!closing) console.warn('A background service operation failed.');
+    });
+    group.add(settled);
+    void settled.then(() => group.delete(settled));
   }
   function updated(sessionId: string) {
     broadcast({ type: 'session.updated', session: store.get(sessionId).session });
@@ -993,11 +1005,11 @@ export function createProxyServer(options: ServerOptions) {
       await publishAccount(peer);
       return;
     }
+    const { NativeLogin, accountLogout, checkSetupToken, configureSetupToken } =
+      await (nativeAccount ??= import('./native-account.ts'));
     if (command.type === 'account.code') {
-      if (!login?.url)
+      if (!login?.url || login.process.cancelled || loggingOut)
         throw new DomainError('login_inactive', phrase('service:account.loginEnded'));
-      // The token is shown to whoever finished the sign-in, which may be a later connection than the one that began it.
-      login.owner = peer;
       login.process.submit(command.code);
       return;
     }
@@ -1005,10 +1017,10 @@ export function createProxyServer(options: ServerOptions) {
       login?.process.cancel();
       return;
     }
-    if (terminals.size || runs.size || mutations.size)
+    if (closing || terminals.size || runs.size || mutations.size || loggingOut)
       throw new DomainError('native_busy', phrase('service:account.busy'));
-    const { NativeLogin, accountLogout, checkSetupToken, configureSetupToken } =
-      await import('./native-account.ts');
+    if (updates?.installing)
+      throw new DomainError('service_upgrading', phrase('service:update.upgrading'));
     if (command.type === 'account.token') {
       if (login) throw new DomainError('login_active', phrase('service:account.cancelLoginFirst'));
       checkSetupToken(command.token);
@@ -1025,6 +1037,7 @@ export function createProxyServer(options: ServerOptions) {
       return;
     }
     if (command.type === 'account.logout') {
+      loggingOut = true;
       login?.process.cancel();
       try {
         await accountLogout(options.claude.executable);
@@ -1033,6 +1046,8 @@ export function createProxyServer(options: ServerOptions) {
           'logout_failed',
           phrase('service:account.logoutFailed', { detail: wordsOf(error) }),
         );
+      } finally {
+        loggingOut = false;
       }
       quotas.clear();
       await publishAccount();
@@ -1062,7 +1077,7 @@ export function createProxyServer(options: ServerOptions) {
                 error: notice,
               });
             }
-            if (succeeded) completeOnboarding();
+            if (succeeded && !current.process.cancelled) completeOnboarding();
             track(publishAccount(undefined, notice).catch(() => {}));
           },
           (text) => {
@@ -1096,6 +1111,7 @@ export function createProxyServer(options: ServerOptions) {
     // A terminal's session is read by a CLI of its own that does not take it up (its figures stay as they were).
     if (runs.size || mutations.size)
       throw new DomainError('native_busy', phrase('service:account.statusAfterRun'));
+    assertNativeStart();
     const resume = !terminals.has(command.sessionId);
     const last = resume ? null : store.lastMetrics(command.sessionId);
     mutations.set(command.sessionId, 'status');
@@ -1139,13 +1155,15 @@ export function createProxyServer(options: ServerOptions) {
     if (!options.claude)
       throw new DomainError('native_unavailable', phrase('service:simulation.noTerminal'));
     const running = terminals.get(command.sessionId);
+    if (running?.process?.closing || running?.process?.exited)
+      throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
     if (running?.process) return attachTerminal(peer, running, command);
-    // The terminal's own CLI takes care of the session while it is held.
-    compactions.cancel(command.sessionId);
+    assertNativeStart();
     if (terminals.has(command.sessionId) || runs.has(command.sessionId) || mutations.size)
       throw new DomainError('native_busy', phrase('service:terminal.busy'));
     const device = target(peer, session);
-    const ssh = seats.get(device)?.door?.ssh;
+    const seat = seats.get(device);
+    const ssh = seat?.door?.ssh;
     if (!ssh && device !== serverDevice.id)
       throw new DomainError('execution_offline', phrase('service:device.notReadyShort'));
     room();
@@ -1171,6 +1189,7 @@ export function createProxyServer(options: ServerOptions) {
       },
     };
     terminals.set(current.sessionId, current);
+    compactions.cancel(command.sessionId);
     try {
       const { NativeTerminal, terminalArguments, terminalEnvironment } =
         await import('./native-terminal.ts');
@@ -1207,7 +1226,12 @@ export function createProxyServer(options: ServerOptions) {
         if (writeTerminalMcpConfig(mcpConfigPath, mcp.servers))
           current.continued.mcpConfigPath = mcpConfigPath;
       }
-      if (closing || peer.socket.readyState !== WebSocket.OPEN)
+      if (
+        closing ||
+        peer.left ||
+        peer.socket.readyState !== WebSocket.OPEN ||
+        (seat && seats.get(device) !== seat)
+      )
         throw new Error('Connection closed');
       completeOnboarding();
       const reach = sessionSsh(store.directory, session.id, ssh, session.device?.id);
@@ -1299,7 +1323,7 @@ export function createProxyServer(options: ServerOptions) {
             });
           terminals.delete(current.sessionId);
           // What the terminal's CLI did not compact before it ended is the service's again.
-          if (compactions.settings.enabled) armCompaction(current.sessionId);
+          if (!closing && compactions.settings.enabled) armCompaction(current.sessionId);
         },
       );
       record(
@@ -1327,6 +1351,7 @@ export function createProxyServer(options: ServerOptions) {
         rmSync(current.continued.statusPath, { force: true });
       }
       if (terminals.get(current.sessionId) === current) terminals.delete(current.sessionId);
+      if (!closing && compactions.settings.enabled) armCompaction(current.sessionId);
       throw new DomainError('terminal_failed', phrase('service:terminal.startFailed'));
     }
   }
@@ -1362,6 +1387,8 @@ export function createProxyServer(options: ServerOptions) {
   // stops runs no hook, so its end is known only this way.
   function heardTerminal(terminal: Terminal, ended = false, told?: TerminalActivity) {
     const { continued } = terminal;
+    if (!ended && (terminal.process?.exited || terminals.get(terminal.sessionId) !== terminal))
+      return continued.heard;
     const task = continued.heard
       .then(async () => {
         const { hooks, offset } = terminalHooks(continued.hooksPath, continued.offset);
@@ -1497,7 +1524,11 @@ export function createProxyServer(options: ServerOptions) {
     if (continued.activity !== 'working' || !INTERRUPTS.has(data)) return;
     const { offset } = continued;
     setTimeout(() => {
-      if (continued.activity === 'working' && continued.offset === offset)
+      if (
+        terminals.get(terminal.sessionId) === terminal &&
+        continued.activity === 'working' &&
+        continued.offset === offset
+      )
         void heardTerminal(terminal, false, 'idle');
     }, 2000).unref();
   }
@@ -1555,6 +1586,7 @@ export function createProxyServer(options: ServerOptions) {
   ) {
     if (session.activeRun)
       throw new DomainError('run_active', phrase('service:session.manageRunActive'));
+    assertMutationAvailable();
     mutations.set(command.sessionId, 'session');
     try {
       if (options.claude && store.hasNativeContext(command.sessionId)) {
@@ -1590,22 +1622,33 @@ export function createProxyServer(options: ServerOptions) {
   // A fork is the native session copied under a new ID, together with the proxy's record of it. The SDK cuts
   // a copy after a message and only knows the source's message IDs, so stopping before a message takes two
   // copies: one through that message, then one of it up to the entry before its last.
-  async function fork(peer: Peer, command: CommandOf<'session.fork'>, session: Session) {
+  const pendingForks = new Map<string, { input: string; result: Promise<string> }>();
+  function assertMutationAvailable() {
+    if (options.claude && (runs.size || terminals.size || mutations.size))
+      throw new DomainError('native_busy', phrase('service:session.updating'));
+  }
+  async function fork(
+    peer: Peer,
+    command: CommandOf<'session.fork'>,
+    session: Session,
+    input: string,
+  ) {
     if (session.activeRun)
       throw new DomainError('run_active', phrase('service:session.forkRunActive'));
+    assertMutationAvailable();
     const place = { device: deviceOf(peer), projectPath: command.projectPath };
-    const existing = store.created(command.requestId);
-    if (existing) return existing.id;
     const before = command.beforeMessageId
       ? store.forkPoint(command.sessionId, command.beforeMessageId)
       : undefined;
     const { title } = command;
     let id: string = randomUUID();
     let resumable = false;
+    let uncommittedDir: string | undefined;
     mutations.set(command.sessionId, 'session');
     try {
       if (options.claude && store.hasNativeContext(command.sessionId)) {
         const dir = nativeDirectory(store.directory, nativeRoot(command.sessionId));
+        uncommittedDir = dir;
         if (!command.beforeMessageId) {
           id = (await forkSession(command.sessionId, { dir, title })).sessionId;
           resumable = true;
@@ -1635,11 +1678,15 @@ export function createProxyServer(options: ServerOptions) {
         resumable,
         place,
         before,
+        input,
       );
+      uncommittedDir = undefined;
       broadcast({ type: 'session.updated', session: created });
       announceProjects();
       return created.id;
     } catch (error) {
+      if (resumable && uncommittedDir)
+        await deleteSession(id, { dir: uncommittedDir }).catch(() => {});
       if (error instanceof DomainError) throw error;
       throw new DomainError('native_mutation_failed', phrase('service:session.forkFailed'));
     } finally {
@@ -1659,18 +1706,23 @@ export function createProxyServer(options: ServerOptions) {
     if (command.type === 'session.compact' && !store.hasNativeContext(command.sessionId))
       throw new DomainError('native_context_missing', phrase('service:session.compactNoContext'));
     const continued = command.type === 'run.continue';
-    if (continued && session.activeRun)
-      throw new DomainError('run_active', phrase('service:run.active'));
     const text =
       command.type === 'session.compact' ? '/compact' : continued ? CONTINUE : command.text;
     const scenario = command.type === 'message.send' ? command.scenario : 'chat';
     // A repeated request ID is the same message arriving again, not a second message.
     const existing = store.userMessage(command.sessionId, command.requestId);
     if (existing?.payload.type === 'message.user') {
-      if (existing.payload.text !== text || existing.payload.scenario !== scenario)
+      if (
+        existing.payload.text !== text ||
+        existing.payload.scenario !== scenario ||
+        !!existing.payload.continued !== continued
+      )
         throw new DomainError('request_conflict', phrase('service:request.conflict'));
       return;
     }
+    assertNativeStart();
+    if (continued && session.activeRun)
+      throw new DomainError('run_active', phrase('service:run.active'));
     if (session.activeRun) {
       const active = runs.get(command.sessionId);
       if (!options.claude || command.type !== 'message.send' || !active?.input)
@@ -1845,6 +1897,47 @@ export function createProxyServer(options: ServerOptions) {
 
   // Resolves to the session ID carried in the response frame; account and usage commands have none.
   async function execute(peer: Peer, command: Command): Promise<string | undefined> {
+    if (
+      (command.type === 'session.create' || command.type === 'server.session.create') &&
+      pendingForks.has(command.requestId)
+    )
+      throw new DomainError('request_conflict', phrase('service:request.conflict'));
+    if (command.type === 'session.fork') {
+      const device = deviceOf(peer);
+      const input = JSON.stringify([
+        command.type,
+        command.sessionId,
+        device.id,
+        command.title,
+        command.projectPath,
+        command.beforeMessageId,
+      ]);
+      const pending = pendingForks.get(command.requestId);
+      if (pending) {
+        if (pending.input !== input)
+          throw new DomainError('request_conflict', phrase('service:request.conflict'));
+        return pending.result;
+      }
+      const existing = store.created(
+        command.requestId,
+        input,
+        (session) =>
+          session.device?.id === device.id &&
+          session.title === command.title &&
+          (!command.projectPath || command.projectPath === session.projectPath),
+      );
+      if (existing) return existing.id;
+      if (mutations.has(command.sessionId) || terminals.has(command.sessionId))
+        throw new DomainError('session_busy', phrase('service:session.updating'));
+      assertNativeStart();
+      const result = fork(peer, command, store.get(command.sessionId).session, input);
+      pendingForks.set(command.requestId, { input, result });
+      try {
+        return await result;
+      } finally {
+        pendingForks.delete(command.requestId);
+      }
+    }
     if (isWebCommand(command)) {
       send(
         peer,
@@ -1976,7 +2069,13 @@ export function createProxyServer(options: ServerOptions) {
           throw new DomainError('updates_unavailable', phrase('service:update.untracked'));
         // The restart at the end cuts off whatever goes on. What is at work holds it back unless the user forces it;
         // an open terminal at rest, and background tasks a finished turn left, only end.
-        const held = upgradeHeld(store.list(), mutations.size > 0, !!login);
+        const held = upgradeHeld(
+          store.list(),
+          mutations.size > 0 ||
+            loggingOut ||
+            [...terminals.values()].some((terminal) => !terminal.process),
+          !!login,
+        );
         if (held && !command.force) throw new DomainError('native_busy', held);
         try {
           updates.install(command.version);
@@ -1996,13 +2095,19 @@ export function createProxyServer(options: ServerOptions) {
       }
       case 'project.move': {
         const from = pathKey(command.from);
+        const device = deviceOf(peer);
         if (
           store
             .list()
-            .some((session) => mutations.has(session.id) && pathKey(session.projectPath) === from)
+            .some(
+              (session) =>
+                (mutations.has(session.id) || terminals.has(session.id)) &&
+                pathKey(session.projectPath) === from &&
+                (session.device ? session.device.id === device.id : platformOf(device) === 'win32'),
+            )
         )
           throw new DomainError('session_busy', phrase('service:session.updating'));
-        for (const session of store.moveProject(command.from, command.to, deviceOf(peer)))
+        for (const session of store.moveProject(command.from, command.to, device))
           broadcast({ type: 'session.updated', session });
         announceProjects();
         return undefined;
@@ -2020,22 +2125,40 @@ export function createProxyServer(options: ServerOptions) {
         announceProjects();
         return undefined;
       case 'session.create': {
-        const device = destination(peer, command);
-        const session = store.create(
-          command.requestId,
-          command.title,
+        const deviceId = command.deviceId ?? deviceOf(peer).id;
+        const plain = !!command.plain && deviceId === peer.device?.id;
+        const input = createInput(
+          deviceId,
           command.projectPath,
-          device,
-          command.plain && device === peer.device,
+          command.title,
+          plain,
           command.autoTitle,
         );
+        const prior = store.existingCreate(
+          command.requestId,
+          input,
+          deviceId,
+          command.projectPath,
+          command.title,
+          command.autoTitle,
+        );
+        const session =
+          prior ??
+          store.create(
+            command.requestId,
+            command.title,
+            command.projectPath,
+            destination(peer, command),
+            plain,
+            command.autoTitle,
+          );
         peer.subscriptions.clear();
         peer.subscriptions.add(session.id);
         broadcast({ type: 'session.updated', session });
         // A new session offers the account's models from the start, as Claude Code last gave them in any session;
         // its first run reads them again. Without them a client that has seen no other session, such as ccdt serving
         // ACP, could offer only the default.
-        const known = store.latestCapabilities();
+        const known = !prior && store.latestCapabilities();
         if (known) record(session.id, command.requestId, known);
         announceProjects();
         return session.id;
@@ -2125,11 +2248,6 @@ export function createProxyServer(options: ServerOptions) {
     }
     if (terminals.has(command.sessionId))
       throw new DomainError('native_busy', phrase('service:session.inCcdt'));
-    if (
-      updates?.installing &&
-      (command.type === 'message.send' || command.type === 'session.compact')
-    )
-      throw new DomainError('service_upgrading', phrase('service:update.upgrading'));
     switch (command.type) {
       case 'session.configure':
         broadcast({
@@ -2156,10 +2274,9 @@ export function createProxyServer(options: ServerOptions) {
       }
       case 'session.delete':
       case 'session.rename':
+        assertNativeStart();
         await manageSession(command, session);
         break;
-      case 'session.fork':
-        return fork(peer, command, session);
       case 'message.send':
       case 'session.compact':
       case 'run.continue':
@@ -2482,7 +2599,7 @@ export function createProxyServer(options: ServerOptions) {
       !(await portFree(request.port))
     )
       return { outcome: 'used', name };
-    if (signal.aborted || !peers.has(peer)) return { outcome: 'timeout', name };
+    if (closing || signal.aborted || !peers.has(peer)) return { outcome: 'timeout', name };
     // Checked after the wait above, so that two requests at once cannot both be put to the user.
     if ([...forwardAsks.values()].some((ask) => ask.device === seat.device))
       return { outcome: 'busy', name };
@@ -2560,9 +2677,7 @@ export function createProxyServer(options: ServerOptions) {
   // A request ID is answered once: a resend gets the same response, never a second execution.
   function dispatch(peer: Peer, command: Command) {
     // Reauthentication proofs and imported private keys must not stay in the request cache.
-    const serialized = command.type.startsWith('web.')
-      ? createHash('sha256').update(JSON.stringify(command)).digest('hex')
-      : JSON.stringify(command);
+    const serialized = createHash('sha256').update(JSON.stringify(command)).digest('hex');
     const previous = peer.responses.get(command.requestId);
     if (previous) {
       if (previous.command === serialized)
@@ -2575,6 +2690,16 @@ export function createProxyServer(options: ServerOptions) {
           code: 'request_conflict',
           ...said(phrase('service:request.conflict')),
         });
+      return;
+    }
+    if (peer.responses.size - peer.completedResponses.size >= REMEMBERED) {
+      send(peer, {
+        type: 'response',
+        requestId: command.requestId,
+        ok: false,
+        code: 'request_busy',
+        ...said(phrase('service:request.busy')),
+      });
       return;
     }
     const response = execute(peer, command).then(
@@ -2595,10 +2720,17 @@ export function createProxyServer(options: ServerOptions) {
       }),
     );
     peer.responses.set(command.requestId, { command: serialized, response });
-    // A resend follows its request closely: the latest few are all that can still be asked for again.
-    if (peer.responses.size > REMEMBERED)
-      peer.responses.delete(peer.responses.keys().next().value!);
-    track(response.then((value) => send(peer, value)));
+    track(
+      response.then((value) => {
+        peer.completedResponses.add(command.requestId);
+        if (peer.completedResponses.size > REMEMBERED) {
+          const oldest = peer.completedResponses.values().next().value!;
+          peer.completedResponses.delete(oldest);
+          peer.responses.delete(oldest);
+        }
+        send(peer, value);
+      }),
+    );
   }
   // The computer's place here, made when the first of its connections says which computer it is.
   function enter(peer: Peer) {
@@ -2714,6 +2846,7 @@ export function createProxyServer(options: ServerOptions) {
         left: false,
         subscriptions: new Set(),
         responses: new Map(),
+        completedResponses: new Set(),
       };
       peers.add(peer);
       // Browsers wait for sign-in in places of their own, so that they cannot crowd out desktops.
@@ -2747,6 +2880,7 @@ export function createProxyServer(options: ServerOptions) {
       }, 15000);
       socket.on('error', () => socket.terminate());
       socket.on('message', (data, isBinary) => {
+        if (closing || socket.readyState !== WebSocket.OPEN || peer.left) return;
         let value: unknown;
         try {
           if (isBinary) throw new Error('Binary frame');
@@ -2828,6 +2962,15 @@ export function createProxyServer(options: ServerOptions) {
             socket.close(4003, 'Reserved device');
             return;
           }
+          if (
+            peer.device &&
+            (peer.device.id !== identity.data.id ||
+              platformOf(peer.device) !== (identity.data.platform ?? 'win32'))
+          ) {
+            socket.close(4003, 'Device identity changed');
+            return;
+          }
+          if (peer.device) return;
           peer.device = {
             id: identity.data.id,
             name: peer.name,

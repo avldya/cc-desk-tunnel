@@ -98,11 +98,34 @@ save_var() {
 }
 dc() { docker compose --env-file "$CONFIG" -p "$PROJECT_NAME" -f "$COMPOSE" "$@"; }
 load() {
+  admin_config="$(realpath -m -- "$CONFIG")"
   [[ -f "$CONFIG" ]] || fail "没有部署配置，请先执行 init。" "Run init first."
   # This file is a private, locally generated deployment configuration.
   source "$CONFIG"
+  # The config is published only after the staged data is complete. A killed init
+  # between the two final renames can be finished by the next command.
+  if [[ ! -e "$DATA_DIR" && "$DATA_DIR" = /* && "${INIT_STAGE:-}" = "$DATA_DIR.init."* &&
+        -f "$INIT_STAGE/.cc-desk-tunnel-data" ]] && cmp -s -- "$CONFIG" "$INIT_STAGE/.ccdt-init-config"; then
+    mv -nT -- "$INIT_STAGE" "$DATA_DIR" || [[ -f "$DATA_DIR/.cc-desk-tunnel-data" ]]
+  fi
   [[ "$DATA_DIR" = /* && -f "$DATA_DIR/.cc-desk-tunnel-data" ]] || fail "数据目录无效：不是本项目管理的目录。" "Invalid managed data directory."
   DATA_DIR="$(realpath -- "$DATA_DIR")"
+  # The data directory itself stays put throughout a restore, including on a mount point.
+  # The recursive upgrade already owns the same open directory descriptor.
+  local writing=true
+  case "$command" in
+    status|logs|connection|summary) writing=false ;;
+    setup|build|pull|up|stop|restart|upgrade|client|token|release-token|uninstall|backup|restore|certificate|renew) ;;
+    *) return ;;
+  esac
+  if $writing || [[ -n "${CC_DESK_TUNNEL_LANG:-}" && "${SCRIPT_LANG:-}" != "$(t zh en)" ]]; then
+    if [[ "$(uname -s)" = Linux ]] && ! ( [[ -e /proc/self/fd/9 && /proc/self/fd/9 -ef "$DATA_DIR" ]] && flock -xn 9 ); then
+      exec 9<"$DATA_DIR"
+      flock -x 9 || fail "无法锁定部署目录。" "Could not lock the deployment directory."
+      source "$CONFIG"
+    fi
+    if $writing; then recover_restore; fi
+  fi
   [[ -z "${CC_DESK_TUNNEL_LANG:-}" || "${SCRIPT_LANG:-}" = "$(t zh en)" ]] || save_var SCRIPT_LANG "$(t zh en)"
 }
 cert_pair() {
@@ -289,18 +312,79 @@ backup_name() {
 }
 # With the service stopped, for SQLite and the native files to agree. Written aside and renamed when complete.
 make_backup() {
-  local note
-  note="$(mktemp -d)"
+  local note partial
+  note="$(mktemp -d)" || return 1
+  partial="$(mktemp -- "$1.partial.XXXXXX")" || { rm -rf -- "$note"; return 1; }
   printf 'CC Desk Tunnel 服务端备份\nversion=%s\ncreated=%s\nhost=%s\nmode=%s\nurl=%s\n' "$(version_of)" \
     "$(date '+%Y-%m-%d %H:%M:%S %z')" "$(hostname 2>/dev/null || true)" "$MODE" "$CONNECTION_URL" > "$note/$NOTE"
   if ! tar --exclude=./state/connections --exclude=./state/devices --exclude=./state/backups --exclude=./home/.cache \
-    --exclude=./.restore --exclude=./.replaced -czf "$1.partial" -C "$note" "$NOTE" -C "$DATA_DIR" .; then
-    rm -rf -- "$note" "$1.partial"
+    --exclude=./.restore --exclude=./.replaced --exclude=./.ccdt-restore --exclude='./.ccdt-restore-init.*' -czf "$partial" -C "$note" "$NOTE" -C "$DATA_DIR" .; then
+    rm -rf -- "$note" "$partial"
     return 1
   fi
   rm -rf -- "$note"
-  chmod 600 "$1.partial"
-  mv -- "$1.partial" "$1"
+  if ! ln -- "$partial" "$1"; then rm -f -- "$partial"; return 1; fi
+  rm -- "$partial"
+}
+# A restore can cross filesystem mount boundaries only above DATA_DIR. Inside it each
+# rename is atomic. The phase on disk makes rollback restartable between any two moves.
+begin_replace() {
+  local setup_journal
+  restore_work="$DATA_DIR/.ccdt-restore"
+  # Publish a fully initialized journal before stopping the service.
+  setup_journal="$(mktemp -d "$DATA_DIR/.ccdt-restore-init.XXXXXX")"
+  mkdir -- "$setup_journal/old" "$setup_journal/new"
+  printf 'staging\n' > "$setup_journal/phase"
+  chmod 711 "$setup_journal"; chmod 644 "$setup_journal/phase"
+  if $was_running; then touch "$setup_journal/was-running"; fi
+  if [[ "$1" = tls ]]; then touch "$setup_journal/tls-only"; fi
+  mv -T -- "$setup_journal" "$restore_work"
+}
+restore_phase() {
+  printf '%s\n' "$1" > "$restore_work/phase.new" && chmod 644 "$restore_work/phase.new" &&
+    mv -f -- "$restore_work/phase.new" "$restore_work/phase"
+}
+move_entries() {
+  local source="$1" destination="$2" live_parent="${3:-$DATA_DIR}" entry name live
+  for entry in "$source"/* "$source"/.[!.]* "$source"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    name="${entry##*/}"; live="$live_parent/$name"
+    [[ "$live" != "$restore_work" && "$live" != "$DATA_DIR/.cc-desk-tunnel-data" && "$live" != "$admin_config" ]] || continue
+    [[ ! -f "$restore_work/tls-only" || "$live" = "$DATA_DIR/tls" || "$live" = "$DATA_DIR/tls/"* ]] || continue
+    if [[ "$admin_config" = "$live/"* ]]; then
+      # Keep the local config and its ancestors in place even with a custom path
+      # below the data mount. Move their siblings in both directions on rollback.
+      [[ -d "$entry" && ! -L "$entry" && ! -L "$destination/$name" ]] || return 1
+      mkdir -p -- "$destination/$name" || return 1
+      move_entries "$entry" "$destination/$name" "$live" || return 1
+    else
+      mv -T -- "$entry" "$destination/$name" || return 1
+    fi
+  done
+}
+recover_restore() {
+  restore_work="$DATA_DIR/.ccdt-restore"
+  [[ -d "$restore_work" ]] || return 0
+  local phase
+  [[ ! -L "$restore_work" && -O "$restore_work" && -f "$restore_work/phase" && ! -L "$restore_work/phase" ]] ||
+    fail "还原记录不属于当前管理进程，已保留现场。" "Unexpected restore journal ownership or type."
+  phase="$(cat "$restore_work/phase")" || return 1
+  case "$phase" in
+    committed) rm -rf -- "$restore_work"; return ;;
+    testing|installing)
+      [[ -d "$restore_work/new" && ! -L "$restore_work/new" ]] || return 1
+      dc stop >/dev/null || return 1
+      restore_phase installing || return 1
+      move_entries "$DATA_DIR" "$restore_work/new" || return 1
+      restore_phase saving || return 1 ;;
+    saving|staging|restored) ;;
+    *) fail "还原记录无法识别，已保留现场。" "Unrecognized restore journal; kept for inspection." ;;
+  esac
+  [[ -d "$restore_work/old" && ! -L "$restore_work/old" ]] || return 1
+  move_entries "$restore_work/old" "$DATA_DIR" || return 1
+  restore_phase restored || return 1
+  if [[ -f "$restore_work/was-running" ]]; then dc start >/dev/null || return 1; fi
+  rm -rf -- "$restore_work"
 }
 command="${1:-help}"
 shift || true
@@ -424,7 +508,26 @@ case "$command" in
     URL="${URL:-wss://$HOST:$CONTROL_PORT/ws}"
     if [[ "$MODE" = nginx && "$URL" = "wss://$HOST:$CONTROL_PORT/ws" ]]; then URL="wss://$HOST/ws"; fi
     [[ "$URL" =~ ^wss://[^/@?#]+/ws$ ]] || fail "--url 应为 wss://…/ws 形式的地址。" "--url must be a WSS /ws address."
-    mkdir -p "$DATA_DIR"/{config,tls,home,state,workspace} "$(dirname -- "$CONFIG")"
+    [[ -n "$TOKEN" ]] || TOKEN="$(openssl rand -hex 32)"
+    [[ "$TOKEN" =~ ^[A-Za-z0-9._~+/=-]{24,512}$ ]] || fail "--token 需要 24 到 512 位，只用 A-Z a-z 0-9 . _ ~ + / = -" \
+      "--token needs 24..512 characters from A-Z a-z 0-9 . _ ~ + / = -"
+    safe_value "$URL" || fail "地址含有不支持的字符。" "Unsupported connection URL."
+    mkdir -p "$(dirname -- "$DATA_DIR")"
+    target_data="$DATA_DIR"
+    DATA_DIR="$(mktemp -d -- "$target_data.init.XXXXXX")"
+    config_at="$(realpath -m -- "$CONFIG")"
+    staged_config="$CONFIG"
+    if [[ "$config_at" = "$target_data/"* ]]; then staged_config="$DATA_DIR/${config_at#"$target_data/"}"; fi
+    mkdir -p "$(dirname -- "$staged_config")"
+    init_config="$(mktemp -- "$staged_config.init.XXXXXX")"
+    cleanup_init() {
+      # A config published before a failed rename belongs to this attempt.
+      if [[ -f "$init_config" && "$init_config" -ef "$CONFIG" && -d "$DATA_DIR" ]]; then rm -f -- "$CONFIG"; fi
+      rm -rf -- "$DATA_DIR"
+      rm -f -- "$init_config"
+    }
+    trap cleanup_init EXIT
+    mkdir -p -- "$DATA_DIR"/{config,tls,home,state,workspace}
     touch "$DATA_DIR/.cc-desk-tunnel-data"
     CERT_NAME=cc-desk-tunnel.local
     if [[ "$MODE" = fingerprint ]]; then
@@ -434,9 +537,7 @@ case "$command" in
       cp -- "$KEY" "$DATA_DIR/tls/control.key"
       CERT_NAME="$HOST"
     fi
-    [[ -n "$TOKEN" ]] || TOKEN="$(openssl rand -hex 32)"
-    [[ "$TOKEN" =~ ^[A-Za-z0-9._~+/=-]{24,512}$ ]] || fail "--token 需要 24 到 512 位，只用 A-Z a-z 0-9 . _ ~ + / = -" \
-      "--token needs 24..512 characters from A-Z a-z 0-9 . _ ~ + / = -"
+
     {
       write_var PROXY_ADAPTER claude-code
       write_var PROXY_TOKEN "$TOKEN"
@@ -454,17 +555,27 @@ case "$command" in
     PROJECT_NAME="cc-desk-tunnel-$(openssl rand -hex 4)"
     {
       write_var PROJECT_NAME "$PROJECT_NAME"
-      write_var DATA_DIR "$DATA_DIR"
+      write_var DATA_DIR "$target_data"
+      write_var INIT_STAGE "$DATA_DIR"
       write_var CONTROL_BIND "$CONTROL_BIND"
       write_var CONTROL_PORT "$CONTROL_PORT"
       write_var MODE "$MODE"
       write_var CONNECTION_URL "$URL"
       write_var PROXY_IMAGE cc-desk-tunnel:local
       [[ -z "${CC_DESK_TUNNEL_LANG:-}" ]] || write_var SCRIPT_LANG "$(t zh en)"
-    } > "$CONFIG"
-    if [[ "$(id -u)" = 0 ]]; then
-      chown -R 1000:1000 "$DATA_DIR"
+    } > "$init_config"
+    if [[ "$(id -u)" = 0 ]]; then chown -R 1000:1000 "$DATA_DIR"; fi
+    if [[ "$staged_config" = "$CONFIG" ]]; then
+      cp -- "$init_config" "$DATA_DIR/.ccdt-init-config"
+      ln -- "$init_config" "$CONFIG"
+    else
+      mv -- "$init_config" "$staged_config"
     fi
+    mv -nT -- "$DATA_DIR" "$target_data"
+    [[ ! -d "$DATA_DIR" ]] || fail "数据目录已存在。" "Data directory already exists."
+    trap - EXIT
+    rm -f -- "$init_config" "$target_data/.ccdt-init-config"
+    DATA_DIR="$target_data"
     link_command
     say "已初始化。需要 API 设置时编辑 $DATA_DIR/config/provider.json，然后执行 up。" \
       "Initialized. Edit $DATA_DIR/config/provider.json for API settings, then up."
@@ -506,10 +617,31 @@ case "$command" in
     say "程序版本 $(version_of)。" "Program version $(version_of)."
     link_command
     previous="$PROXY_IMAGE"
+    previous_id="$(docker image inspect -f '{{.Id}}' "$previous" 2>/dev/null || true)"
+    was_running=false; running && was_running=true
     prepare_image
-    # The port frp had before 0.2.10 is no longer published; its setting goes with it.
-    if grep -q '^FRPS_PORT=' "$CONFIG"; then sed -i '/^FRPS_PORT=/d' "$CONFIG"; fi
-    dc up -d --no-build; wait_healthy
+    rollback_upgrade() {
+      local rc=$? image="$previous"
+      trap - EXIT
+      if ((rc)); then
+        # A local rebuild can move the same tag. Keep the old image reachable without
+        # changing the tag used by any other deployment.
+        if [[ -n "$previous_id" && "$(docker image inspect -f '{{.Id}}' "$previous" 2>/dev/null || true)" != "$previous_id" ]]; then
+          image="cc-desk-tunnel:rollback-${previous_id#sha256:}"
+          docker image tag "$previous_id" "$image" || return 1
+        fi
+        save_image "$image" || return 1
+        if $was_running; then dc up -d --no-build || return 1; else dc stop || return 1; fi
+      fi
+      return "$rc"
+    }
+    (
+      trap rollback_upgrade EXIT
+      # The port frp had before 0.2.10 is no longer published.
+      if grep -q '^FRPS_PORT=' "$CONFIG"; then sed -i '/^FRPS_PORT=/d' "$CONFIG"; fi
+      dc up -d --no-build; wait_healthy
+      trap - EXIT
+    )
     # Each image is a few gigabytes. The one replaced goes, if it is one of this project's that can be had again.
     if [[ "$previous" != "$PROXY_IMAGE" && "$previous" =~ ^(ghcr\.io/sun168567/cc-desk-tunnel:.+|cc-desk-tunnel:local)$ ]] \
       && [[ "$(docker image inspect -f '{{.Id}}' "$previous" 2>/dev/null)" != "$(docker image inspect -f '{{.Id}}' "$PROXY_IMAGE")" ]] \
@@ -582,7 +714,8 @@ case "$command" in
     [[ -d "$(dirname -- "$archive")" ]] || fail "没有目录 $(dirname -- "$archive")。" "No directory $(dirname -- "$archive")."
     [[ "$archive" != "$DATA_DIR/"* ]] || fail "备份必须放在数据目录之外。" "Backup must be outside the data directory."
     was_running=false; running && was_running=true
-    trap 'if $was_running; then dc start >/dev/null; fi' EXIT
+    begin_replace all
+    trap 'rc=$?; trap - EXIT; recover_restore || exit 1; exit "$rc"' EXIT
     say "备份期间服务暂停，数据多时需要几分钟…" "The service pauses for the backup; with much data it takes a few minutes…"
     dc stop
     make_backup "$archive" || fail "备份失败，没有保存任何内容。" "Backup failed; nothing was saved."
@@ -625,6 +758,8 @@ case "$command" in
       source_text="$(t 主机 host) $(sed -n 's/^host=//p' <<< "$note") · $(t 版本 version) ${from:-$(t 未知 unknown)} · $(sed -n 's/^created=//p' <<< "$note")"
     fi
     safety="$(dirname -- "$archive")/$(backup_name -before-restore)"
+    first_safety="$safety"; suffix=1
+    while [[ -e "$safety" ]]; do safety="${first_safety%.tar.gz}-$((++suffix)).tar.gz"; done
     red='' plain=''
     if [[ -t 1 ]]; then red=$'\e[1;31m' plain=$'\e[0m'; fi
     if [[ -n "$english" ]]; then
@@ -664,21 +799,18 @@ NOTICE
       [[ "$answer" = yes ]] || { say "已取消，没有改动。" "Cancelled; nothing changed."; exit 0; }
     fi
     was_running=false; running && was_running=true
+    begin_replace all
+    trap 'rc=$?; trap - EXIT; rm -f -- "$listing"; recover_restore || exit 1; exit "$rc"' EXIT
     dc stop
     say "另存现有数据…" "Saving the data here…"
     if ! make_backup "$safety"; then
-      if $was_running; then dc start >/dev/null; fi
       fail "无法另存现有数据，没有还原。" "Could not save the current data; nothing was restored."
     fi
     say "还原…" "Restoring…"
     # Unpacked beside the data, on the same disk even when the data directory is a mount of its own, then put in
     # place by renaming.
-    stage="$DATA_DIR/.restore" old="$DATA_DIR/.replaced"
-    rm -rf -- "$stage" "$old"
-    mkdir -- "$stage" "$old"
+    stage="$restore_work/new" old="$restore_work/old"
     if ! tar -xzf "$archive" -C "$stage" --no-same-owner; then
-      rm -rf -- "$stage" "$old"
-      if $was_running; then dc start >/dev/null; fi
       fail "无法解开备份，数据保持原样。" "Could not unpack the backup; the data is as it was."
     fi
     rm -f -- "$stage/$NOTE"
@@ -693,21 +825,20 @@ NOTICE
         > "$stage/config/service.env.new"
       mv -- "$stage/config/service.env.new" "$stage/config/service.env"
     fi
-    for entry in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
-      [[ -e "$entry" || -L "$entry" ]] && [[ "$entry" != "$stage" && "$entry" != "$old" ]] || continue
-      mv -- "$entry" "$old/"
-    done
-    for entry in "$stage"/* "$stage"/.[!.]* "$stage"/..?*; do
-      [[ -e "$entry" || -L "$entry" ]] || continue
-      mv -- "$entry" "$DATA_DIR/"
-    done
-    rm -rf -- "$stage" "$old"
+    [[ ! -e "$stage/.ccdt-restore" && ! -L "$stage/.ccdt-restore" ]] || fail "备份含有还原工作目录。" "Backup contains a restore work directory."
+    if [[ "$(id -u)" = 0 ]]; then chown -R 1000:1000 "$stage"; fi
+    restore_phase saving
+    move_entries "$DATA_DIR" "$old"
+    restore_phase installing
+    move_entries "$stage" "$DATA_DIR"
     chmod 700 "$DATA_DIR"
-    [[ "$(id -u)" != 0 ]] || chown -R 1000:1000 "$DATA_DIR"
-    say "已还原。还原前的数据另存在 ${safety}，确认无误后可以删除。" \
-      "Restored. The data from before is saved in ${safety}; delete it once all is well."
+    restore_phase testing
     docker image inspect "$PROXY_IMAGE" >/dev/null 2>&1 || prepare_image
     dc up -d --no-build; wait_healthy
+    restore_phase committed
+    recover_restore
+    say "已还原。还原前的数据另存在 ${safety}，确认无误后可以删除。" \
+      "Restored. The data from before is saved in ${safety}; delete it once all is well."
     summary
     ;;
   certificate|renew)
@@ -728,11 +859,21 @@ NOTICE
       cp -- "$1" "$temp/control.crt"; cp -- "$2" "$temp/control.key"
     fi
     was_running=false; running && was_running=true
+    begin_replace tls
+    trap 'rc=$?; trap - EXIT; rm -rf -- "$temp"; recover_restore || exit 1; exit "$rc"' EXIT
+    cp -a -- "$DATA_DIR/tls" "$restore_work/new/tls"
+    install -m 600 "$temp/control.crt" "$restore_work/new/tls/control.crt"
+    install -m 600 "$temp/control.key" "$restore_work/new/tls/control.key"
+    [[ "$(id -u)" != 0 ]] || chown 1000:1000 "$restore_work/new/tls"/control.{crt,key}
     dc stop
-    install -m 600 "$temp/control.crt" "$DATA_DIR/tls/control.crt"
-    install -m 600 "$temp/control.key" "$DATA_DIR/tls/control.key"
-    [[ "$(id -u)" != 0 ]] || chown 1000:1000 "$DATA_DIR"/tls/control.{crt,key}
+    restore_phase saving
+    move_entries "$DATA_DIR" "$restore_work/old"
+    restore_phase installing
+    move_entries "$restore_work/new" "$DATA_DIR"
+    restore_phase testing
     if $was_running; then dc start; wait_healthy; fi
+    restore_phase committed
+    recover_restore
     say "前端证书已更换。指纹模式下，客户端需要改填新的证书指纹。" "Frontend certificate replaced. Fingerprint mode clients must update their pin."
     ;;
   *) usage; fail "未知命令：$command" "Unknown command: $command" ;;

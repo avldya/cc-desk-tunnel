@@ -33,6 +33,26 @@ import type { Execution } from '../src/device-terms.ts';
 const windows: Execution = { platform: 'win32', shells: ['pwsh'] };
 const gitBash: Execution = { platform: 'win32', shells: ['pwsh', 'bash'] };
 
+test('closing during bind releases listeners and preserves a replacement door', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'ccdt-bind-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const tunnel = new Tunnel({}, directory, randomUUID(), () => {});
+  const opening = tunnel.start();
+  await Promise.all([assert.rejects(opening, /closed/i), tunnel.close()]);
+  assert.equal(existsSync(tunnel.directory), false);
+  const device = randomUUID();
+  const old = new Door({}, directory, device);
+  const binding = old.start();
+  const cleanup = old.close();
+  const fresh = new Door({}, directory, device);
+  try {
+    await Promise.all([binding, cleanup, fresh.start()]);
+    assert.ok(existsSync(fresh.directory));
+  } finally {
+    await fresh.close();
+  }
+});
+
 // A tunnel whose device is this test: `carrier()` opens the device's end of a carrier over a real WebSocket pair and
 // hands the service's end to the tunnel, as the service does; the CONNECT streams the tunnel opens arrive there.
 async function harness(t: TestContext, pairMs = 5000) {

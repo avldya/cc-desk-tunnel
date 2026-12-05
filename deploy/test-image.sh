@@ -24,6 +24,24 @@ docker run --rm --entrypoint bash "$IMAGE" -c '
   test -s /app/apps/server/help/zh-CN/index.md
 '
 manage init --host 127.0.0.1 --mode nginx --data "$TEMP/data" --control-port 19874
+# Exercise the container entrypoint separately from the manager. The service user
+# must read the root-owned journal and only start after all data is in place.
+journal="$TEMP/data/.ccdt-restore"
+mkdir -m 711 -- "$journal"
+for phase in staging saving installing testing restored committed; do
+  printf '%s\n' "$phase" > "$journal/phase"
+  chmod 644 "$journal/phase"
+  case "$phase" in
+    testing|restored|committed) docker run --rm -v "$TEMP/data:/data:Z" "$IMAGE" /bin/true ;;
+    *)
+      if docker run --rm -v "$TEMP/data:/data:Z" "$IMAGE" /bin/true > "$TEMP/guard.log" 2>&1; then
+        echo "Container started in restore phase $phase." >&2; exit 1
+      fi
+      grep -q 'Restore in progress' "$TEMP/guard.log" ;;
+  esac
+done
+rm -- "$journal/phase"
+rmdir -- "$journal"
 seed_old_data() {
 docker run --rm -i --entrypoint node -v "$TEMP/data:/data:Z" "$IMAGE" --input-type=module <<'JS'
 import { SessionStore } from '/app/apps/server/src/store.ts';

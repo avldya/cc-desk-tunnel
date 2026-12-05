@@ -74,8 +74,11 @@ export class ServiceUpdates {
   private notify: (state: ServiceUpdate) => void;
   private pending: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private first: NodeJS.Timeout | undefined;
   private pace: typeof downloadPace;
   private stopped = false;
+  private shutdown = new AbortController();
+  private cleanup: Promise<void> = Promise.resolve();
   // The installer of this version on its way into the client directory; undefined once it is there or while
   // nothing is being fetched.
   preparing: InstallerProgress | undefined;
@@ -90,13 +93,15 @@ export class ServiceUpdates {
     return this.state.state === 'installing' || this.state.state === 'restarting';
   }
   start() {
-    const first = setTimeout(() => void this.check(), 60_000);
-    first.unref();
+    if (this.timer || this.stopped) return;
+    this.first = setTimeout(() => void this.check(), 60_000);
+    this.first.unref();
     this.timer = setInterval(() => void this.check(), 6 * 3600_000);
     this.timer.unref();
     // Clients need the installer of this version. It is fetched beside the running service, never as a step
     // of an upgrade: the service is useful without it, and a client can also get it from the release page.
-    void this.tidy().then(() => this.prepareInstaller());
+    this.cleanup = this.tidy();
+    void this.cleanup.then(() => this.prepareInstaller());
   }
   // Removes what earlier upgrades left behind, now that this program has started: the programs of other
   // versions, which nothing starts any more, and downloads that never finished. Nothing else is touched.
@@ -116,6 +121,8 @@ export class ServiceUpdates {
   }
   stop() {
     this.stopped = true;
+    this.shutdown.abort();
+    clearTimeout(this.first);
     clearInterval(this.timer);
     clearTimeout(this.retry);
   }
@@ -124,7 +131,8 @@ export class ServiceUpdates {
   prepareInstaller() {
     if (this.fetching || this.stopped) return;
     clearTimeout(this.retry);
-    this.fetching = this.release(`tags/v${this.version}`)
+    this.fetching = this.cleanup
+      .then(() => this.release(`tags/v${this.version}`))
       .then((manifest) => this.installer(manifest))
       .catch(() => {
         if (this.stopped) return;
@@ -138,7 +146,7 @@ export class ServiceUpdates {
   }
   private set(state: ServiceUpdate) {
     this.state = state;
-    this.notify(state);
+    if (!this.stopped) this.notify(state);
   }
   private async get(
     url: string,
@@ -154,7 +162,7 @@ export class ServiceUpdates {
         ...(this.options.token ? { Authorization: `Bearer ${this.options.token}` } : {}),
         ...headers,
       },
-      signal,
+      signal: AbortSignal.any([signal, this.shutdown.signal]),
     });
     if (!response.ok || !response.body) {
       await response.body?.cancel();
@@ -273,7 +281,7 @@ export class ServiceUpdates {
     await this.download(manifest, name, target, (received) => {
       this.preparing = { version: manifest.version, received, size };
     });
-    this.options.installed?.();
+    if (!this.stopped) this.options.installed?.();
   }
   private runtimeLevel() {
     try {
@@ -283,12 +291,13 @@ export class ServiceUpdates {
     }
   }
   check() {
-    if (this.installing) return Promise.resolve();
+    if (this.stopped || this.installing) return Promise.resolve();
     this.pending ??= (async () => {
       const previous = this.state;
       this.set({ ...previous, state: 'checking', detail: undefined });
       try {
         const manifest = await this.release('latest');
+        if (this.stopped) return;
         const checkedAt = Date.now();
         if (!isNewer(manifest.version, this.version)) {
           this.manifest = undefined;
@@ -303,6 +312,7 @@ export class ServiceUpdates {
           });
         }
       } catch (error) {
+        if (this.stopped) return;
         this.manifest = undefined;
         this.set({ state: 'failed', detail: wordsOf(error), checkedAt: Date.now() });
       }
@@ -314,7 +324,12 @@ export class ServiceUpdates {
   // Runs in the background; progress and the outcome reach clients as state changes.
   install(version: string) {
     const manifest = this.manifest;
-    if (this.state.state !== 'available' || !manifest || manifest.version !== version)
+    if (
+      this.stopped ||
+      this.state.state !== 'available' ||
+      !manifest ||
+      manifest.version !== version
+    )
       throw failure(phrase('service:update.notAvailable'));
     const root = this.options.programDir!;
     const target = join(root, version);
@@ -324,6 +339,7 @@ export class ServiceUpdates {
     void (async () => {
       try {
         // Only the running program is kept beside the new one.
+        await this.cleanup;
         await this.clearPrograms();
         mkdirSync(work, { recursive: true });
         const archive = join(root, `${version}.tar.gz`);
@@ -369,13 +385,15 @@ export class ServiceUpdates {
           );
           await run(join(work, 'cli/bin/claude'), ['--version']);
         }
+        this.shutdown.signal.throwIfAborted();
         await rm(target, { recursive: true, force: true });
         await rename(work, target);
         await rm(join(root, 'attempts'), { force: true });
         await writeFile(join(root, 'current.new'), `${version}\n`);
+        this.shutdown.signal.throwIfAborted();
         await rename(join(root, 'current.new'), join(root, 'current'));
         this.set({ state: 'restarting', latest: version });
-        this.options.restart();
+        if (!this.stopped) this.options.restart();
       } catch (error) {
         await rm(work, { recursive: true, force: true }).catch(() => undefined);
         const reason = (error as { stderr?: string }).stderr?.trim().split('\n').at(-1);

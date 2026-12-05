@@ -95,6 +95,39 @@ function event(sessionId, sequence, text = 'text') {
   };
 }
 
+test('an IndexedDB miss for the previous selection never starts another history delivery', async (t) => {
+  const {
+    client,
+    sessions: [a, b],
+    socket,
+    snapshot,
+  } = fixture(t);
+  client.select(a.id);
+  snapshot(a, [event(a.id, 5)], { hasEarlier: true });
+  client.disk.historyId = 'cached';
+  t.mock.getter(client.disk, 'ready', () => true);
+  let finish;
+  t.mock.method(
+    client.disk,
+    'earlier',
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  t.mock.method(client.disk, 'latest', async () => null);
+  const previous = client.loadEarlier(a.id);
+  client.select(b.id);
+  await new Promise((resolve) => setImmediate(resolve));
+  finish({ after: 0 });
+  await previous;
+  assert.equal(
+    socket.sent.filter((m) => m.type === 'session.history' && m.sessionId === a.id).length,
+    0,
+  );
+  assert.equal(client.state.selectedId, b.id);
+});
+
 test('history parts preserve the snapshot boundary while live output continues and renew only their own wait', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { client, socket, sessions } = fixture(t);

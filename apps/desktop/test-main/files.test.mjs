@@ -28,6 +28,29 @@ const sftpServer = [
 ].find((path) => existsSync(path));
 const skip = sftpServer ? false : 'no OpenSSH SFTP server on this machine';
 
+test('copying an empty file creates it and can replace a nonempty destination', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'ccdt-empty-copy-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const files = createFiles({ open: () => assert.fail('local copy') });
+  t.after(() => files.close());
+  const source = join(base, 'empty');
+  const dir = join(base, 'dest');
+  const target = join(dir, 'empty');
+  mkdirSync(dir);
+  writeFileSync(source, '');
+  const copy = (conflict) =>
+    files.transfer({
+      from: { target: 'local', paths: [source] },
+      to: { target: 'local', dir },
+      conflict,
+    });
+  await copy('resume');
+  assert.equal(readFileSync(target).length, 0);
+  writeFileSync(target, 'old');
+  await copy('replace');
+  assert.equal(readFileSync(target).length, 0);
+});
+
 async function fixture(t) {
   const base = mkdtempSync(join(tmpdir(), 'cc-files-'));
   const service = new FileService(join(base, 'data'), {

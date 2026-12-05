@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { TaskList, terminalStatuses } from '@cc-desk-tunnel/protocol';
 import { Follow, catchUp, findSession } from './agent.mjs';
 import { t } from './i18n.mjs';
@@ -156,6 +157,7 @@ export function promptText(blocks = []) {
 export async function serveAcp(context, { input = process.stdin, output = process.stdout } = {}) {
   let service;
   let connecting;
+  let inputEnded = false;
   // The ACP sessions served, by the service's session ID which is their ID too.
   const sessions = new Map();
   const asked = new Map();
@@ -169,16 +171,21 @@ export async function serveAcp(context, { input = process.stdin, output = proces
   const ask = (method, params) =>
     new Promise((resolve, reject) => {
       const id = `ccdt-${nextId++}`;
-      asked.set(id, { resolve, reject });
+      asked.set(id, { resolve, reject, sessionId: params.sessionId });
       write({ id, method, params });
     });
 
   // One connection to the service for every session, with this computer's execution channel for runs on it; made
   // again after it is lost.
   async function connected(session) {
+    if (inputEnded) throw new Error(t('cli:acp.inputEnded'));
     if (service && !service.ended) return service;
     connecting ??= (async () => {
       const made = await context.connect();
+      if (inputEnded) {
+        await made.close();
+        throw new Error(t('cli:acp.inputEnded'));
+      }
       made.on('message', route);
       made.once('end', () => {
         if (service === made) service = undefined;
@@ -191,6 +198,10 @@ export async function serveAcp(context, { input = process.stdin, output = proces
   }
   async function kept(made, session) {
     const after = await context.keep(made, session);
+    if (inputEnded) {
+      await after.close();
+      throw new Error(t('cli:acp.inputEnded'));
+    }
     if (after !== made) {
       after.on('message', route);
       service = after;
@@ -249,6 +260,7 @@ export async function serveAcp(context, { input = process.stdin, output = proces
   // A recorded event as ACP says it. Text is passed on as it streams; a stretch recorded whole is said here only where
   // none of it streamed, as when it is replayed or arrived while the connection was being made again.
   function translate(served, payload, live) {
+    if (sessions.get(served.id) !== served) return;
     const id = served.id;
     // Claude Code's task list is ACP's plan, given whole each time it changes.
     if (served.tasks.apply(payload))
@@ -307,7 +319,10 @@ export async function serveAcp(context, { input = process.stdin, output = proces
         });
         break;
       case 'approval.requested':
-        if (live) void permission(served, payload.approvalId);
+        if (live)
+          void permission(served, payload.approvalId).catch((error) =>
+            context.err(t('cli:acp.replyFailed', { reason: error.message })),
+          );
         break;
       case 'native.mode':
         chosen(served, { permissionMode: payload.permissionMode });
@@ -380,11 +395,15 @@ export async function serveAcp(context, { input = process.stdin, output = proces
       return;
     }
     // Answered meanwhile in a window, or the turn cancelled: nothing is sent.
-    if (outcome?.outcome !== 'selected' || !served.follow.approvals.has(approvalId)) return;
-    const allowed = outcome.optionId !== 'reject';
-    await (
-      await connected()
+    if (
+      outcome?.outcome !== 'selected' ||
+      !options.some((option) => option.optionId === outcome.optionId)
     )
+      return;
+    const made = await connected();
+    if (sessions.get(served.id) !== served || !served.follow.approvals.has(approvalId)) return;
+    const allowed = outcome.optionId !== 'reject';
+    await made
       .request({
         type: 'approval.reply',
         sessionId: served.id,
@@ -402,7 +421,20 @@ export async function serveAcp(context, { input = process.stdin, output = proces
       throw Object.assign(new Error(t('cli:acp.noSession', { id: sessionId })), { code: -32602 });
     return found;
   }
+  function detachSession(id) {
+    const entry = sessions.get(id);
+    if (!entry) return;
+    sessions.delete(id);
+    entry.closed.abort();
+    entry.wake?.();
+    for (const [key, reply] of asked) {
+      if (reply.sessionId !== id) continue;
+      asked.delete(key);
+      reply.reject(new Error(t('cli:acp.noSession', { id })));
+    }
+  }
   function serve(session) {
+    detachSession(session.id);
     const entry = {
       id: session.id,
       follow: new Follow(session.id),
@@ -410,6 +442,9 @@ export async function serveAcp(context, { input = process.stdin, output = proces
       tasks: new TaskList(),
       question: false,
       wake: undefined,
+      prompts: Promise.resolve(),
+      cancelEpoch: 0,
+      closed: new AbortController(),
       mode: session.permissionMode ?? 'auto',
       model: session.model ?? null,
       effort: session.effort ?? null,
@@ -501,7 +536,7 @@ export async function serveAcp(context, { input = process.stdin, output = proces
     },
     // The client is done with the session here; it stays on the service, as every session does.
     'session/close'({ sessionId }) {
-      sessions.delete(sessionId);
+      detachSession(sessionId);
       return {};
     },
     async 'session/set_mode'({ sessionId, modeId }) {
@@ -533,25 +568,49 @@ export async function serveAcp(context, { input = process.stdin, output = proces
       const entry = served(sessionId);
       const words = promptText(prompt);
       if (!words) throw Object.assign(new Error(t('cli:acp.noText')), { code: -32602 });
-      let made = await connected();
-      made = await kept(made, made.sessions.get(sessionId) ?? { id: sessionId });
-      entry.question = false;
-      // The message's events may come before the answer to it: what is followed begins at it from the start. What was
-      // learnt of the session's tools and approvals stays.
-      const messageId = randomUUID();
-      entry.follow = Object.assign(new Follow(sessionId, messageId), {
-        tools: entry.follow.tools,
-        approvals: entry.follow.approvals,
-        seen: entry.follow.seen,
+      const epoch = entry.cancelEpoch;
+      const current = () => sessions.get(sessionId) === entry && entry.cancelEpoch === epoch;
+      const result = entry.prompts.then(async () => {
+        if (!current()) return { stopReason: 'cancelled' };
+        let made = await connected();
+        made = await kept(made, made.sessions.get(sessionId) ?? { id: sessionId });
+        if (!current()) return { stopReason: 'cancelled' };
+        entry.question = false;
+        // The message's events may come before the answer to it: what is followed begins at it from the start. What was
+        // learnt of the session's tools and approvals stays.
+        const messageId = randomUUID();
+        entry.follow = Object.assign(new Follow(sessionId, messageId), {
+          tools: entry.follow.tools,
+          approvals: entry.follow.approvals,
+          seen: entry.follow.seen,
+        });
+        await made.request({ type: 'message.send', sessionId, text: words, requestId: messageId });
+        if (sessions.get(sessionId) === entry && entry.cancelEpoch !== epoch) {
+          const active = made.sessions.get(sessionId)?.activeRun;
+          if (active && entry.follow.started && active.id === entry.follow.runId)
+            await made.request({ type: 'run.cancel', sessionId, runId: active.id }).catch(() => {});
+        }
+        return { stopReason: await turn(entry) };
       });
-      await made.request({ type: 'message.send', sessionId, text: words, requestId: messageId });
-      return { stopReason: await turn(entry) };
+      entry.prompts = result.catch(() => {});
+      const { signal } = entry.closed;
+      let onClose;
+      const closed = new Promise((resolve) => {
+        onClose = () => resolve({ stopReason: 'cancelled' });
+        signal.addEventListener('abort', onClose, { once: true });
+      });
+      try {
+        return await Promise.race([result, closed]);
+      } finally {
+        signal.removeEventListener('abort', onClose);
+      }
     },
   };
 
   // Until the turn ends, Claude waits on a question, or the connection is lost and made again.
   async function turn(entry) {
     for (;;) {
+      if (sessions.get(entry.id) !== entry) return 'cancelled';
       const made = service;
       const status = entry.follow.status;
       if (entry.question) return 'end_turn';
@@ -582,13 +641,17 @@ export async function serveAcp(context, { input = process.stdin, output = proces
       if (!service || service.ended) {
         // Made again, the run is caught up with from the newest page of its history.
         for (let wait = 1000; ; wait = Math.min(wait * 2, 15000)) {
+          if (sessions.get(entry.id) !== entry) return 'cancelled';
           try {
             const again = await connected({ id: entry.id });
-            await catchUp(again, entry.follow, (event) => translate(entry, event.payload, true));
+            if (sessions.get(entry.id) !== entry) return 'cancelled';
+            await catchUp(again, entry.follow, (event) => {
+              if (sessions.get(entry.id) === entry) translate(entry, event.payload, true);
+            });
             break;
           } catch (error) {
             if (error.code === 'unauthorized' || error.code === 'version_mismatch') throw error;
-            await new Promise((resolve) => setTimeout(resolve, wait));
+            await delay(wait, undefined, { signal: entry.closed.signal }).catch(() => {});
           }
         }
       }
@@ -606,6 +669,7 @@ export async function serveAcp(context, { input = process.stdin, output = proces
     }
     if (message.method === 'session/cancel') {
       const entry = sessions.get(message.params?.sessionId);
+      if (entry) entry.cancelEpoch++;
       const run = entry && service?.sessions.get(entry.id)?.activeRun;
       if (run)
         await service
@@ -645,6 +709,8 @@ export async function serveAcp(context, { input = process.stdin, output = proces
     }
     void handle(message);
   }
+  inputEnded = true;
+  for (const id of sessions.keys()) detachSession(id);
   for (const waiting of asked.values()) waiting.reject(new Error(t('cli:acp.inputEnded')));
   await service?.close().catch(() => {});
   return 0;

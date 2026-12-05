@@ -144,6 +144,23 @@ test('transport waiters close, bounded backlog rejects, and unrelated or subagen
   assert.equal((await pending).done, true);
 });
 
+test('a result cannot acknowledge an input the SDK has not consumed', async () => {
+  const { input, events } = fixture();
+  const id = randomUUID();
+  input.submit(id, 'pending');
+  const done = result([id]);
+  input.observe(done);
+  assert.equal(input.endTurn(done), false);
+  const stream = input.stream();
+  assert.equal((await stream.next()).value?.uuid, id);
+  input.close();
+  assert.deepEqual(
+    events.flatMap((e) => (e.type === 'message.delivery' ? [e.status] : [])),
+    ['submitted', 'queued', 'unconfirmed'],
+  );
+  await stream.next();
+});
+
 test('fatal and older native results seal the input while reporting uncertain deliveries', async () => {
   for (const done of [
     { type: 'result', is_error: true, queued_turn_count: 1 },

@@ -202,6 +202,7 @@ export function App({
   const [error, setError] = useState<string | RequestInterruptedError | null>(null);
   // One request at a time from this window; `refreshing` is the slower native status read.
   const [busy, setBusy] = useState(false);
+  const activeActions = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
   const statusPending = useRef(false);
   const [quotaError, setQuotaError] = useState<string | null>(null);
@@ -212,7 +213,7 @@ export function App({
   const refreshed = useRef(new Set<string>());
   // The folders that hold plain sessions; new ones are made in the first.
   const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
-  const [drafts, setDraft] = useDrafts();
+  const [drafts, setDraft, clearOnSuccess] = useDrafts();
   const [scenario, setScenario] = useState<Scenario>('chat');
   const [slashOpen, setSlashOpen] = useState(false);
   // The side column is shown beside the page on a wide window and laid over it on a narrow one.
@@ -840,6 +841,7 @@ export function App({
 
   async function act(action: () => Promise<void>) {
     setError(null);
+    activeActions.current++;
     setBusy(true);
     try {
       await action();
@@ -852,7 +854,7 @@ export function App({
             : t('common:failed'),
       );
     } finally {
-      setBusy(false);
+      setBusy(--activeActions.current > 0);
     }
   }
   // Remote mode connects through the main process, which opens the tunnel and returns a loopback address.
@@ -1253,10 +1255,11 @@ export function App({
   async function send(text = draft) {
     if (!selected || !text.trim() || inputDisabled) return;
     const sessionId = selected.id;
+    const clear = clearOnSuccess(sessionId);
     setSlashOpen(false);
     await act(async () => {
       await client.request({ type: 'message.send', sessionId, text, scenario });
-      setDraft(sessionId, '');
+      clear();
     });
   }
   // Takes up the last turn, which was stopped or cut off, without the user writing anything.
@@ -1267,12 +1270,13 @@ export function App({
       await client.request({ type: 'run.continue', sessionId });
     });
   }
-  async function compact() {
+  async function compact(fromComposer = false) {
     if (!selected || controlsDisabled || !canCompact) return;
     setSlashOpen(false);
-    setDraft(selected.id, '');
+    const clear = fromComposer && draft.startsWith('/') ? clearOnSuccess(selected.id) : null;
     await act(async () => {
       await client.request({ type: 'session.compact', sessionId: selected.id });
+      clear?.();
     });
   }
   async function configure(values: {
@@ -2437,7 +2441,7 @@ export function App({
                 }}
                 resume={stopped && !inputDisabled ? resume : undefined}
                 compact={() => {
-                  void compact();
+                  void compact(true);
                 }}
                 refresh={() => {
                   void refreshStatus();

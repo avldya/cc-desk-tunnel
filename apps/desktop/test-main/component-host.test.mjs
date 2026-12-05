@@ -317,6 +317,10 @@ test(
         join(vendor, 'openssh/ssh.exe'),
         [
           '-T',
+          '-F',
+          'none',
+          '-o',
+          'IdentitiesOnly=yes',
           '-p',
           String(port),
           '-i',
@@ -330,12 +334,20 @@ test(
           `${metadata.username}@127.0.0.1`,
           `"%CC_DESK_TUNNEL_PWSH%" -NoLogo -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, 'utf16le').toString('base64')}`,
         ],
-        { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
       );
       sshStopped = new Promise((resolve) => ssh.once('close', resolve));
-      let output = '';
+      let output = '',
+        diagnostic = '';
+      ssh.stderr.on('data', (data) => {
+        diagnostic = (diagnostic + data.toString('utf8')).slice(-1500);
+      });
       ssh.stdout.on('data', (data) => (output += data.toString('utf8')));
-      await until(() => output.includes('command-started'));
+      await until(() => {
+        if (ssh.exitCode !== null)
+          assert.fail('Fixture SSH exited before the command started: ' + diagnostic);
+        return output.includes('command-started');
+      });
       await writeFile(join(directory, 'stop'), '');
       assert.equal(await stopped, 0);
       await sshStopped;

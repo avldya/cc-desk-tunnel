@@ -179,16 +179,37 @@ export default function FilePanel({
     () => localStorage.getItem(`files-notice:${noticeKey}`) === 'closed',
   );
   const generation = useRef(0);
+  const previewRead = useRef(0);
+  const folderReads = useRef(new Map<string, symbol>());
+  const cancelAsk = useRef<(() => void) | undefined>(undefined);
+  function closePreview() {
+    previewRead.current++;
+    setPreview(null);
+  }
+  useEffect(
+    () => () => {
+      generation.current++;
+      previewRead.current++;
+      cancelAsk.current?.();
+    },
+    [sessionKey, place.id],
+  );
 
   const load = useCallback(
     async (directory: string) => {
       const at = generation.current;
+      const ticket = Symbol();
+      folderReads.current.set(directory, ticket);
+      const current = () =>
+        at === generation.current && folderReads.current.get(directory) === ticket;
       try {
         const entries = await api().list(place.id, directory);
-        if (at === generation.current) setFolders((all) => ({ ...all, [directory]: { entries } }));
+        if (current()) setFolders((all) => ({ ...all, [directory]: { entries } }));
       } catch (error) {
-        if (at === generation.current)
+        if (current())
           setFolders((all) => ({ ...all, [directory]: { error: (error as Error).message } }));
+      } finally {
+        if (folderReads.current.get(directory) === ticket) folderReads.current.delete(directory);
       }
     },
     [place.id],
@@ -196,10 +217,13 @@ export default function FilePanel({
   // Opens a place at a folder: the session's, or where the place starts.
   const go = useCallback(
     async (directory?: string | null) => {
-      generation.current++;
+      const own = ++generation.current;
+      cancelAsk.current?.();
       setFolders({});
       setSelected(null);
-      setPreview(null);
+      closePreview();
+      setRoot(null);
+      setCurrent(null);
       setMessage(null);
       // A service whose image has no SFTP server has nothing to list; the panel says so instead.
       if (place.kind === 'server' && info && !info.server) {
@@ -211,40 +235,50 @@ export default function FilePanel({
         try {
           where = await api().home(place.id);
         } catch (error) {
+          if (own !== generation.current) return false;
           setRoot(null);
           setMessage((error as Error).message);
           return;
         }
+      if (own !== generation.current) return false;
       setRoot(where);
       setCurrent(where);
       void load(where);
+      return true;
     },
     [place, start, load, info],
   );
   // One of the session's folders on the service; Claude Code makes the one of its records only when it has some.
   async function openFolder(path: string, missing: string) {
+    const own = ++generation.current;
     try {
       await api().stat(place.id, path);
     } catch {
-      setMessage(missing);
+      if (own === generation.current) setMessage(missing);
       return;
     }
-    await go(path);
+    if (own === generation.current) await go(path);
   }
   // A path asked for opens its folder, and the file itself; one in another place waits for that place.
   const pending = useRef<{ place: string; path: string } | null>(null);
   // Whether the panel has opened its first place, before which a request waits for it.
   const opened = useRef(false);
   async function reveal(path: string) {
+    const own = ++generation.current;
     let directory = true;
     try {
       directory = (await api().stat(place.id, path)).kind === 'directory';
     } catch (error) {
-      setMessage((error as Error).message);
+      if (own === generation.current) setMessage((error as Error).message);
       return;
     }
-    await go(directory ? path : parentOf(style, path));
-    if (!directory) void show(path);
+    if (own !== generation.current) return;
+    if (
+      (await go(directory ? path : parentOf(style, path))) &&
+      !directory &&
+      generation.current === own + 1
+    )
+      void show(path);
   }
   useEffect(() => {
     if (!request) return;
@@ -312,16 +346,19 @@ export default function FilePanel({
       void load(directory);
   };
   async function show(path: string) {
+    const ticket = ++previewRead.current;
     setSelected(path);
     setCurrent(parentOf(style, path));
     setPreview({ path, size: 0, truncated: false, shown: null });
     try {
       const read = await api().read(place.id, path);
+      if (ticket !== previewRead.current) return;
       const shown = previewOf(baseName(style, path), read.bytes);
       setPreview((now) =>
         now?.path === path ? { path, size: read.size, truncated: read.truncated, shown } : now,
       );
     } catch (error) {
+      if (ticket !== previewRead.current) return;
       setPreview((now) =>
         now?.path === path
           ? { path, size: 0, truncated: false, shown: null, error: (error as Error).message }
@@ -337,14 +374,18 @@ export default function FilePanel({
   );
 
   const askFor = <T,>(request: (resolve: (value: T) => void) => Ask) =>
-    new Promise<T>((resolve) =>
-      setAsk(
-        request((value) => {
-          setAsk(null);
-          resolve(value);
-        }),
-      ),
-    );
+    new Promise<T | null>((resolve) => {
+      cancelAsk.current?.();
+      const finish = (value: T | null) => {
+        if (cancelAsk.current !== cancel) return;
+        cancelAsk.current = undefined;
+        setAsk(null);
+        resolve(value);
+      };
+      const cancel = () => finish(null);
+      cancelAsk.current = cancel;
+      setAsk(request(finish));
+    });
   // Copies into a folder of a place, asking first when names there are taken.
   async function copy(
     from: { place: string; paths: string[] },
@@ -353,9 +394,11 @@ export default function FilePanel({
     const names = from.paths.map((path) =>
       baseName(from.place === 'local' ? places[0]!.style : 'posix', path),
     );
+    const own = generation.current;
     let conflict: 'replace' | 'skip' | 'resume' = 'replace';
     try {
       const taken = await api().exists(to.place.id, to.dir, names);
+      if (own !== generation.current) return;
       const clashing = names.filter((_name, index) => taken[index]);
       if (clashing.length) {
         const answer = await askFor<'replace' | 'skip' | 'resume' | null>((resolve) => ({
@@ -363,7 +406,7 @@ export default function FilePanel({
           names: clashing,
           resolve,
         }));
-        if (!answer) return;
+        if (!answer || own !== generation.current) return;
         conflict = answer;
       }
     } catch (error) {
@@ -385,6 +428,7 @@ export default function FilePanel({
     });
   }
   function run({ label, request }: Pick<Transfer, 'label' | 'request'>) {
+    const own = generation.current;
     const id = crypto.randomUUID();
     setTransfers((all) => [...all, { id, label, request, done: 0, total: 0, state: 'running' }]);
     const finish = (change: Partial<Transfer>) =>
@@ -397,7 +441,8 @@ export default function FilePanel({
         (result) => {
           if (result.cancelled) return finish({ state: 'cancelled' });
           finish({ state: 'done', done: result.bytes, total: result.bytes });
-          if (request.to.target === place.id) void load(request.to.dir);
+          if (own === generation.current && request.to.target === place.id)
+            void load(request.to.dir);
         },
         (error: Error) => finish({ state: 'failed', error: error.message }),
       );
@@ -442,13 +487,16 @@ export default function FilePanel({
     }));
     if (!yes) return;
     await act(() => api().remove(place.id, paths), paths);
-    if (preview && paths.some((path) => within(style, preview.path, path))) setPreview(null);
+    if (preview && paths.some((path) => within(style, preview.path, path))) closePreview();
   }
   async function act(change: () => Promise<unknown>, around: string[]) {
+    const at = generation.current;
     try {
       await change();
+      if (at !== generation.current) return;
       setMessage(null);
     } catch (error) {
+      if (at !== generation.current) return;
       setMessage((error as Error).message);
     }
     reloadAround(around);
@@ -802,7 +850,7 @@ export default function FilePanel({
     <section className="file-preview" aria-label={t('files:previewLabel')}>
       <header className="file-preview-head">
         {narrow && (
-          <IconButton title={t('files:backToFolder')} onClick={() => setPreview(null)}>
+          <IconButton title={t('files:backToFolder')} onClick={closePreview}>
             <ArrowLeft />
           </IconButton>
         )}

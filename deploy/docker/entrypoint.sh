@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+if [[ -d /data/.ccdt-restore ]]; then
+  case "$(cat /data/.ccdt-restore/phase)" in
+    restored|testing|committed) ;;
+    *) echo 'Restore in progress. Complete recovery with manage.sh before starting.' >&2; exit 1 ;;
+  esac
+fi
 mkdir -p /data/home /data/state /data/workspace
 if [ ! -r /data/config/service.env ] || [ ! -w /data/home ] || [ ! -w /data/state ]; then
   echo "Run manage.sh init first; data must be writable by container uid 1000." >&2

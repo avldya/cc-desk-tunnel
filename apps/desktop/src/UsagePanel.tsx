@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
 import type { UsagePage, UsageSummary } from '@cc-desk-tunnel/protocol';
 import type { ProxyClient } from './client.ts';
@@ -62,6 +62,7 @@ export default function UsagePanel({
   const [page, setPage] = useState<UsagePage | null>(null);
   // Which page of the records is shown, from the newest.
   const [index, setIndex] = useState(0);
+  const generation = useRef(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hover, setHover] = useState<number | null>(null);
@@ -95,6 +96,7 @@ export default function UsagePanel({
   // moves the end.
   const load = useCallback(
     async (index: number) => {
+      const own = ++generation.current;
       setLoading(true);
       setError(null);
       try {
@@ -108,18 +110,23 @@ export default function UsagePanel({
           bucketMinutes: range.bucketMinutes,
           offsetMinutes: -new Date().getTimezoneOffset(),
         });
+        if (generation.current !== own) return;
         setPage(result);
         setIndex(index);
       } catch (error) {
+        if (generation.current !== own) return;
         setError(error instanceof Error ? error.message : t('account:readFailed'));
       } finally {
-        setLoading(false);
+        if (generation.current === own) setLoading(false);
       }
     },
     [client, range, model],
   );
   useEffect(() => {
     void load(0);
+    return () => {
+      generation.current++;
+    };
   }, [load]);
   // Empty buckets are drawn too, so the time axis stays even.
   const bars = useMemo(() => {
@@ -454,6 +461,7 @@ export default function UsagePanel({
                         disabled={loading}
                         onKeyDown={(event) => {
                           if (event.key !== 'Enter') return;
+                          event.preventDefault();
                           const wanted = Math.round(Number(event.currentTarget.value));
                           if (wanted >= 1 && wanted <= pages) void load(wanted - 1);
                           else event.currentTarget.value = String(index + 1);

@@ -888,8 +888,12 @@ handle('login:save', (event, login) => {
 // Here the connection's window is made, hidden, with the connection's storage, and connects; its reports go to the
 // sign-in window (see `signin:report`). A service new here gets a connection that stays a try until it signs in.
 // A process that has opened another connection's storage hands the sign-in to a new process.
+let signInAttempt = 0;
 handle('launcher:start', async (event, form) => {
   if (event.sender !== launcherWindow?.webContents || mainWindow) return {};
+  const attempt = ++signInAttempt;
+  const current = () =>
+    attempt === signInAttempt && event.sender === launcherWindow?.webContents && !mainWindow;
   const login = {
     url: String(form?.url ?? '').trim(),
     fingerprint: String(form?.fingerprint ?? '').trim(),
@@ -907,6 +911,7 @@ handle('launcher:start', async (event, form) => {
     (await connections.tell(base, found.id, 'show'))
   )
     return { shown: connections.labelOf(base, found) || login.url };
+  if (!current()) return {};
   const choices = { remember: form?.remember === true, autoLogin: form?.autoLogin === true };
   if (tried !== null && found?.id !== tried) {
     startProcess([], {
@@ -918,6 +923,7 @@ handle('launcher:start', async (event, form) => {
     return {};
   }
   const token = String(form?.token ?? '').trim() || (found ? await savedToken(found.id) : '');
+  if (!current()) return {};
   if (!token) return { error: t('desktop:error.noToken') };
   if (mainWindow) return {};
   let id = found?.id;
@@ -965,6 +971,7 @@ handle('launcher:cancel', (event) => {
   if (event.sender === launcherWindow?.webContents && !entered) endAttempt(null);
 });
 function endAttempt(report) {
+  signInAttempt++;
   const window = mainWindow;
   mainWindow = null;
   handed = null;

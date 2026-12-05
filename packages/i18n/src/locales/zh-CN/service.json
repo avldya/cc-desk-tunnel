@@ -1,6 +1,7 @@
 {
   "failed": "服务处理失败。",
   "request": {
+    "busy": "此连接正在处理的请求过多，请等待已有请求完成后重试。",
     "conflict": "请求 ID 已被其他内容使用。",
     "browserUnsupported": "浏览器不支持这项操作，请使用桌面客户端。"
   },
@@ -39,6 +40,7 @@
     "toolSkipped": "模拟工具未执行。"
   },
   "account": {
+    "changing": "请等待 Claude 账号变更完成后再试。",
     "busy": "请先结束原生运行或终端，再管理账号。",
     "loginEnded": "登录流程已结束，请重新获取链接。",
     "cancelLoginFirst": "请先取消正在进行的浏览器登录。",

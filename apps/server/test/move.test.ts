@@ -40,6 +40,34 @@ function ran(store: SessionStore, sessionId: string) {
   return said.projectPath;
 }
 
+test('an interrupted project move rolls back the registry, members and cached session records', (t) => {
+  const f = fixture(t);
+  const from = f.session.projectPath;
+  const second = f.store.create(randomUUID(), 'second', from, device);
+  f.store.database.exec(
+    "CREATE TEMP TRIGGER interrupt_move BEFORE UPDATE ON sessions WHEN (SELECT count(*) FROM sessions WHERE json_extract(metadata, '$.projectPath') = 'new') = 1 BEGIN SELECT RAISE(ABORT,'interrupted'); END",
+  );
+  assert.throws(() => f.store.moveProject(from, 'new', device), /interrupted/);
+  assert.equal(f.store.get(f.session.id).session.projectPath, from);
+  assert.equal(f.store.get(second.id).session.projectPath, from);
+  assert.equal(f.store.isProject(device.id, from), true);
+  assert.equal(f.store.isProject(device.id, 'new'), false);
+  assert.equal(f.reopen().moveProject(from, 'new', device).length, 2);
+});
+
+test('a create retry compares its original inputs after rename, move and restart', (t) => {
+  const f = fixture(t);
+  const request = randomUUID();
+  const made = f.store.create(request, 'original', '/a', device);
+  f.store.rename(made.id, 'renamed');
+  f.store.move(made.id, '/b', device);
+  const store = f.reopen();
+  assert.equal(store.create(request, 'original', '/a', device).id, made.id);
+  assert.throws(() => store.create(request, 'original', '/a', { ...device, id: randomUUID() }), {
+    code: 'request_conflict',
+  });
+});
+
 test('a session that never ran simply changes its project', (t) => {
   const { store, session } = fixture(t);
   assert.equal(store.move(session.id, 'D:\\项目 乙', device).projectPath, 'D:\\项目 乙');

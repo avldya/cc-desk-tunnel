@@ -440,6 +440,46 @@ function acpClient(f, choose) {
   };
 }
 
+test(
+  'concurrent ACP prompts get separate replies; closing a session settles its current and queued requests',
+  { timeout: 12000 },
+  async (t) => {
+    const f = await fixture(t, 20);
+    const client = acpClient(f, () => ({ outcome: 'cancelled' }));
+    try {
+      const created = await client.request('session/new', { cwd: here, mcpServers: [] });
+      const id = created.result.sessionId;
+      const prompt = (text) =>
+        client.request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text }] });
+      const replies = await Promise.all([prompt('first'), prompt('second')]);
+      assert.deepEqual(
+        replies.map((r) => r.result?.stopReason),
+        ['end_turn', 'end_turn'],
+      );
+      const running = prompt('third');
+      for (let i = 0; i < 100 && !f.server.store.get(id).session.activeRun; i++)
+        await new Promise((done) => setTimeout(done, 5));
+      assert.ok(f.server.store.get(id).session.activeRun);
+      const queued = prompt('must stay local');
+      await client.request('session/close', { sessionId: id });
+      assert.deepEqual(
+        (await Promise.all([running, queued])).map((r) => r.result?.stopReason),
+        ['cancelled', 'cancelled'],
+      );
+      assert.ok(
+        !f.server.store
+          .get(id)
+          .events.some(
+            (e) => e.payload.type === 'message.user' && e.payload.text === 'must stay local',
+          ),
+      );
+    } finally {
+      client.end();
+      await client.served;
+    }
+  },
+);
+
 test('ccdt acp: a session of this directory, its reply streamed, and a tool put to the client and allowed', async (t) => {
   const f = await fixture(t);
   const asked = [];

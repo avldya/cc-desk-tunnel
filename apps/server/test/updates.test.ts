@@ -82,6 +82,20 @@ test('version comparison is numeric', () => {
   assert.equal(isNewer('0.2.1', '0.2.10'), false);
 });
 
+test('stopping a check discards its late result and prevents a new check', async (t) => {
+  const f = await feed(t, '99.0.0');
+  const updates = f.updates();
+  const pending = updates.check();
+  updates.stop();
+  await pending;
+  await updates.check();
+  assert.deepEqual(
+    f.states.map((state) => state.state),
+    ['checking'],
+  );
+  assert.throws(() => updates.install('99.0.0'));
+});
+
 test('a newer release is installable only where the runtime is recent enough', async (t) => {
   const f = await feed(t, '99.0.0', 2);
   const reported = f.updates();

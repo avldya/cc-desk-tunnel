@@ -73,6 +73,19 @@ function fixture(screen?: { detached: () => void }, status?: (activity: Terminal
   };
 }
 
+test('only the latest still-attached screen may publish its snapshot', async () => {
+  const f = fixture({ detached: () => {} });
+  const first = f.terminal.attach(80, 24);
+  const second = f.terminal.attach(100, 35);
+  await Promise.all([first, second]);
+  assert.equal(f.output.length, 1);
+  const abandoned = f.terminal.attach(80, 24);
+  f.terminal.detach();
+  await abandoned;
+  assert.equal(f.output.length, 1);
+  await f.terminal.close();
+});
+
 test('native terminal forwards exact UTF-8 data with bounded frames and pauses until rendering is acknowledged', async () => {
   const f = fixture();
   const text = '中文🙂'.repeat(20000);

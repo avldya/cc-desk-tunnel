@@ -274,6 +274,7 @@ export class ProxyClient {
   // The history read before, kept on disk; and the sessions being shown from it while the service is asked.
   disk = new HistoryCache();
   private opening = new Map<string, Promise<void>>();
+  private historyEpoch = 0;
   getSnapshot = () => this.state;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -523,6 +524,12 @@ export class ProxyClient {
         this.established = true;
         clearTimeout(timeout);
         this.retryAttempt = 0;
+        if (this.disk.historyId !== (message.historyId ?? null)) {
+          this.historyEpoch++;
+          this.cacheOrder = this.state.selectedId ? [this.state.selectedId] : [];
+          this.update({ history: {}, events: {}, live: {} });
+        }
+        this.disk.historyId = message.historyId ?? null;
         const selectedId = message.sessions.some((session) => session.id === this.state.selectedId)
           ? this.state.selectedId
           : null;
@@ -965,12 +972,22 @@ export class ProxyClient {
   async loadEarlier(sessionId: string) {
     const history = this.state.history[sessionId];
     if (!history?.hasEarlier || history.loadingEarlier || history.loading) return;
+    const socket = this.socket;
+    const epoch = this.historyEpoch;
+    const cacheId = this.disk.historyId;
+    const relevant = () =>
+      this.socket === socket &&
+      this.disk.historyId === cacheId &&
+      this.historyEpoch === epoch &&
+      this.state.selectedId === sessionId &&
+      this.state.history[sessionId]?.loadingEarlier;
     this.update({
       history: { ...this.state.history, [sessionId]: { ...history, loadingEarlier: true } },
     });
     try {
       const before = history.firstSequence;
       const held = this.disk.ready ? await this.disk.earlier(sessionId, before) : null;
+      if (!relevant()) return;
       if (held && 'events' in held) {
         const current = this.state.history[sessionId];
         if (current?.loadingEarlier && current.firstSequence === before)
@@ -989,6 +1006,8 @@ export class ProxyClient {
         afterSequence: held?.after ?? 0,
       });
     } catch (error) {
+      if (this.socket !== socket || this.disk.historyId !== cacheId || this.historyEpoch !== epoch)
+        return;
       const current = this.state.history[sessionId];
       if (current)
         this.update({
@@ -1001,8 +1020,16 @@ export class ProxyClient {
   // such as an export: the disk's where it holds them, the service's for the rest, which go on disk as any page does.
   // None of it is shown, so a long history is read without the conversation being laid out again at every page.
   async *earlierPages(sessionId: string, before: number): AsyncGenerator<SessionEvent[]> {
+    const socket = this.socket,
+      cacheId = this.disk.historyId;
+    const check = () => {
+      if (this.socket !== socket || this.disk.historyId !== cacheId)
+        throw new RequestInterruptedError('session.history');
+    };
     for (;;) {
+      check();
       const held = this.disk.ready ? await this.disk.earlier(sessionId, before) : null;
+      check();
       let page: { events: SessionEvent[]; hasEarlier: boolean } | undefined;
       if (held && 'events' in held) page = held;
       else {
@@ -1014,6 +1041,7 @@ export class ProxyClient {
           },
         );
       }
+      check();
       if (!page?.events.length) return;
       yield page.events;
       if (!page.hasEarlier) return;
@@ -1174,6 +1202,18 @@ export class ProxyClient {
       throw new Error(t('connection:historyIncomplete'));
   }
   private cancelHistory(sessionId?: string) {
+    const selected = this.state.selectedId;
+    if (!sessionId || sessionId === selected) {
+      this.historyEpoch++;
+      if (selected && this.state.history[selected]?.loadingEarlier) {
+        this.update({
+          history: {
+            ...this.state.history,
+            [selected]: { ...this.state.history[selected]!, loadingEarlier: false },
+          },
+        });
+      }
+    }
     for (const [requestId, request] of this.pending) {
       if (request.type !== 'session.subscribe' && request.type !== 'session.history') continue;
       if (sessionId && request.sessionId !== sessionId) continue;

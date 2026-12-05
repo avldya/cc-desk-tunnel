@@ -32,6 +32,13 @@ import type {
 } from '@cc-desk-tunnel/protocol';
 
 type StoredSession = SessionSnapshot & { createRequestId: string };
+export const createInput = (
+  deviceId: string,
+  path: string,
+  title: string,
+  plain = false,
+  autoTitle = false,
+) => JSON.stringify(['session.create', deviceId, path, autoTitle ? null : title, plain, autoTitle]);
 // A session going into plan mode remembers the mode it was in, which a plan approved goes back to by default, as
 // Claude Code's own plan approval offers.
 function setMode(session: Session, permissionMode: PermissionMode) {
@@ -107,6 +114,9 @@ export class SessionStore {
         PRIMARY KEY (session_id, sequence)
       );
       CREATE INDEX IF NOT EXISTS events_run ON events(session_id, run_id, sequence);
+      CREATE TABLE IF NOT EXISTS creation_inputs (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, input TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS native_roots (
@@ -540,49 +550,63 @@ export class SessionStore {
     device: Device,
     plain = false,
     autoTitle = false,
+    input = createInput(device.id, projectPath, title, plain, autoTitle),
   ): Session {
-    const row = this.database
-      .prepare('SELECT metadata FROM sessions WHERE create_request_id = ?')
-      .get(requestId);
-    if (row) {
-      const session = sessionSchema.parse(JSON.parse(String(row.metadata)));
-      if (
-        ((!session.autoTitle || !autoTitle) && session.title !== title) ||
-        session.projectPath !== projectPath
-      )
-        throw new DomainError('request_conflict', phrase('service:request.conflict'));
-      return session;
-    }
-    const now = new Date().toISOString();
-    const session: Session = {
-      id: randomUUID(),
+    const existing = this.existingCreate(
+      requestId,
+      input,
+      device.id,
+      projectPath,
       title,
       autoTitle,
-      projectPath,
-      device,
-      nativeRoot: this.rootFor(device, projectPath),
-      permissionMode: 'auto',
-      model: null,
-      effort: null,
-      createdAt: now,
-      updatedAt: now,
-      activeRun: null,
-    };
-    if (!plain) this.register(device, projectPath);
-    this.database
-      .prepare('INSERT INTO sessions VALUES (?, ?, ?)')
-      .run(session.id, JSON.stringify(session), requestId);
-    return session;
+    );
+    if (existing) return existing;
+    const now = new Date().toISOString();
+    this.database.exec('SAVEPOINT create_session');
+    try {
+      const session: Session = {
+        id: randomUUID(),
+        title,
+        autoTitle,
+        projectPath,
+        device,
+        nativeRoot: this.rootFor(device, projectPath),
+        permissionMode: 'auto',
+        model: null,
+        effort: null,
+        createdAt: now,
+        updatedAt: now,
+        activeRun: null,
+      };
+      if (!plain) this.register(device, projectPath);
+      this.database
+        .prepare('INSERT INTO sessions VALUES (?, ?, ?)')
+        .run(session.id, JSON.stringify(session), requestId);
+      this.rememberCreation(session.id, input);
+      this.database.exec('RELEASE create_session');
+      return session;
+    } catch (error) {
+      this.database.exec('ROLLBACK TO create_session; RELEASE create_session');
+      throw error;
+    }
   }
 
   // A plain session on this server has one directory that is both its project and its native root.
   createOnServer(requestId: string, title: string, device: Device, autoTitle = false): Session {
-    const existing = this.created(requestId);
-    if (existing) {
-      if (existing.device?.id !== device.id)
-        throw new DomainError('request_conflict', phrase('service:request.conflict'));
-      return this.create(requestId, title, existing.projectPath, device, true, autoTitle);
-    }
+    const input = JSON.stringify([
+      'server.session.create',
+      device.id,
+      autoTitle ? null : title,
+      autoTitle,
+    ]);
+    const existing = this.created(
+      requestId,
+      input,
+      (session) =>
+        session.device?.id === device.id &&
+        ((session.autoTitle && autoTitle) || session.title === title),
+    );
+    if (existing) return existing;
     const root = randomUUID();
     const projectPath = join(this.directory, 'native', root);
     this.database.exec('BEGIN');
@@ -590,7 +614,7 @@ export class SessionStore {
       this.database
         .prepare('INSERT INTO native_roots VALUES (?, ?, ?)')
         .run(device.id, pathKey(projectPath), root);
-      const session = this.create(requestId, title, projectPath, device, true, autoTitle);
+      const session = this.create(requestId, title, projectPath, device, true, autoTitle, input);
       this.database.exec('COMMIT');
       return session;
     } catch (error) {
@@ -599,11 +623,37 @@ export class SessionStore {
     }
   }
 
-  created(requestId: string) {
+  private rememberCreation(sessionId: string, input: string) {
+    this.database.prepare('INSERT INTO creation_inputs VALUES (?, ?)').run(sessionId, input);
+  }
+  existingCreate(
+    requestId: string,
+    input: string,
+    deviceId: string,
+    projectPath: string,
+    title: string,
+    autoTitle = false,
+  ) {
+    return this.created(
+      requestId,
+      input,
+      (session) =>
+        (!session.device || session.device.id === deviceId) &&
+        session.projectPath === projectPath &&
+        ((session.autoTitle && autoTitle) || session.title === title),
+    );
+  }
+  created(requestId: string, input: string, legacy: (session: Session) => boolean | undefined) {
     const row = this.database
-      .prepare('SELECT metadata FROM sessions WHERE create_request_id = ?')
+      .prepare(
+        'SELECT metadata, input FROM sessions LEFT JOIN creation_inputs ON session_id = id WHERE create_request_id = ?',
+      )
       .get(requestId);
-    return row ? sessionSchema.parse(JSON.parse(String(row.metadata))) : undefined;
+    if (!row) return undefined;
+    const session = sessionSchema.parse(JSON.parse(String(row.metadata)));
+    if (row.input === null ? !legacy(session) : row.input !== input)
+      throw new DomainError('request_conflict', phrase('service:request.conflict'));
+    return session;
   }
   // Where a fork that stops before this message cuts the history. Only a message that started its run
   // qualifies: cutting at one added mid-run would leave half a run behind.
@@ -625,37 +675,46 @@ export class SessionStore {
     native: boolean,
     place: { device: Device; projectPath?: string },
     beforeSequence?: number,
+    input = JSON.stringify([
+      'session.fork',
+      sourceId,
+      place.device.id,
+      title,
+      place.projectPath,
+      beforeSequence,
+    ]),
   ): Session {
     const { session: source } = this.get(sourceId);
     const now = new Date().toISOString();
-    const session: Session = {
-      ...source,
-      id,
-      title,
-      device: place.device,
-      projectPath: place.projectPath ?? source.projectPath,
-      autoTitle: false,
-      // A copy is heard from until it is muted in its turn.
-      muted: undefined,
-      // Claude Code forks a session beside it, in the directory it works in.
-      nativeRoot: native
-        ? (source.nativeRoot ?? source.id)
-        : this.rootFor(place.device, place.projectPath ?? source.projectPath),
-      createdAt: now,
-      updatedAt: now,
-      activeRun: null,
-    };
-    const events = this.events(sourceId, 0, beforeSequence).filter(
-      ({ payload }) =>
-        native || (payload.type !== 'native.session' && payload.type !== 'native.context'),
-    );
     this.database.exec('BEGIN');
     try {
+      const session: Session = {
+        ...source,
+        id,
+        title,
+        device: place.device,
+        projectPath: place.projectPath ?? source.projectPath,
+        autoTitle: false,
+        // A copy is heard from until it is muted in its turn.
+        muted: undefined,
+        // Claude Code forks a session beside it, in the directory it works in.
+        nativeRoot: native
+          ? (source.nativeRoot ?? source.id)
+          : this.rootFor(place.device, place.projectPath ?? source.projectPath),
+        createdAt: now,
+        updatedAt: now,
+        activeRun: null,
+      };
+      const events = this.events(sourceId, 0, beforeSequence).filter(
+        ({ payload }) =>
+          native || (payload.type !== 'native.session' && payload.type !== 'native.context'),
+      );
       // A copy placed in a folder of its own makes it a project; one beside its source is where that is.
       if (place.projectPath) this.register(place.device, place.projectPath);
       this.database
         .prepare('INSERT INTO sessions VALUES (?, ?, ?)')
         .run(id, JSON.stringify(session), requestId);
+      this.rememberCreation(id, input);
       const insert = this.database.prepare('INSERT INTO events VALUES (?, ?, ?, ?)');
       events.forEach((event, index) => {
         const payload =
@@ -666,11 +725,11 @@ export class SessionStore {
         insert.run(id, copy.sequence, copy.runId, JSON.stringify(copy));
       });
       this.database.exec('COMMIT');
+      return session;
     } catch (error) {
       this.database.exec('ROLLBACK');
       throw error;
     }
-    return session;
   }
 
   snapshot(sessionId: string, afterSequence = 0): SessionSnapshot {
@@ -860,29 +919,40 @@ export class SessionStore {
     );
     if (members.some((session) => session.activeRun))
       throw new DomainError('run_active', phrase('service:project.moveRunActive'));
-    this.database
-      .prepare(
-        'UPDATE OR IGNORE native_roots SET path_key = ? WHERE device_id = ? AND path_key = ?',
-      )
-      .run(pathKey(to), device.id, pathKey(from));
-    // The project's row moves where it is, and so keeps its place among projects made in the same moment. Into a
-    // folder that is a project already, it joins that one, which takes its name if it has none.
-    if (pathKey(to) !== pathKey(from) && this.isProject(device.id, to)) {
+    this.database.exec('BEGIN');
+    try {
       this.database
         .prepare(
-          `UPDATE projects SET name = COALESCE(name,
-            (SELECT name FROM projects WHERE device_id = ? AND path_key = ?)) WHERE device_id = ? AND path_key = ?`,
+          'UPDATE OR IGNORE native_roots SET path_key = ? WHERE device_id = ? AND path_key = ?',
         )
-        .run(device.id, pathKey(from), device.id, pathKey(to));
-      this.database
-        .prepare('DELETE FROM projects WHERE device_id = ? AND path_key = ?')
-        .run(device.id, pathKey(from));
-    } else
-      this.database
-        .prepare('UPDATE projects SET path_key = ?, path = ? WHERE device_id = ? AND path_key = ?')
-        .run(pathKey(to), to, device.id, pathKey(from));
-    this.register(device, to);
-    return members.map((session) => this.move(session.id, to, device));
+        .run(pathKey(to), device.id, pathKey(from));
+      // The project's row moves where it is, and so keeps its place among projects made in the same moment. Into a
+      // folder that is a project already, it joins that one, which takes its name if it has none.
+      if (pathKey(to) !== pathKey(from) && this.isProject(device.id, to)) {
+        this.database
+          .prepare(
+            `UPDATE projects SET name = COALESCE(name,
+            (SELECT name FROM projects WHERE device_id = ? AND path_key = ?)) WHERE device_id = ? AND path_key = ?`,
+          )
+          .run(device.id, pathKey(from), device.id, pathKey(to));
+        this.database
+          .prepare('DELETE FROM projects WHERE device_id = ? AND path_key = ?')
+          .run(device.id, pathKey(from));
+      } else
+        this.database
+          .prepare(
+            'UPDATE projects SET path_key = ?, path = ? WHERE device_id = ? AND path_key = ?',
+          )
+          .run(pathKey(to), to, device.id, pathKey(from));
+      this.register(device, to);
+      const moved = members.map((session) => this.move(session.id, to, device));
+      this.database.exec('COMMIT');
+      return moved;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      for (const member of members) this.known.delete(member.id);
+      throw error;
+    }
   }
   // The directory Claude Code works in for a directory of a computer: one for each project, shared by its
   // sessions. A session without a project has a folder of its own there, and so a directory of its own here.

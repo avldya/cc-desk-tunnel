@@ -1,6 +1,7 @@
 {
   "failed": "The service could not handle this.",
   "request": {
+    "busy": "Too many requests are still running on this connection. Try again after one finishes.",
     "conflict": "This request ID is already in use for something else.",
     "browserUnsupported": "The browser can’t do this. Use the desktop client."
   },
@@ -40,6 +41,7 @@
     "toolSkipped": "The simulated tool did not run."
   },
   "account": {
+    "changing": "Wait for the Claude account change to finish.",
     "busy": "End native runs and terminals before managing the account.",
     "loginEnded": "The sign-in has ended. Get a new link.",
     "cancelLoginFirst": "Cancel the browser sign-in in progress first.",

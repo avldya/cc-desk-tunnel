@@ -192,6 +192,23 @@ const event = (name: ServiceEvent['hook_event_name'], fields: object = {}): Serv
   ...fields,
 });
 
+test('shutting down settles queued trials and never starts them', { timeout: 10000 }, async (t) => {
+  const { data, plugins } = fixture(t);
+  plugin(data, 'queue', {
+    hooks: { RunEnded: node('wait.mjs') },
+    files: { 'wait.mjs': 'setInterval(() => {}, 60000);' },
+  });
+  plugins.start();
+  const trials = Array.from({ length: 10 }, () => plugins.attempt('queue', 'RunEnded'));
+  plugins.close();
+  const results = await Promise.all(trials);
+  assert.deepEqual(
+    results.map((r) => r.length),
+    [1, 1, 1, 1, 1, 1, 1, 1, 0, 0],
+  );
+  assert.deepEqual(await plugins.attempt('queue', 'RunEnded'), []);
+});
+
 test('a plugin is read from its files: a manifest is optional, and one whose files are wrong says which', (t) => {
   const { data, plugins } = fixture(t);
   plugin(data, 'acme.push', {

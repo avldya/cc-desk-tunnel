@@ -608,6 +608,7 @@ export class WebAccess {
   }
   private async login(request: IncomingMessage, response: ServerResponse) {
     const address = this.address(request);
+    const settings = this.settings;
     const wait = this.throttle.blocked(address, this.now());
     if (wait || !this.throttle.enter(address)) {
       response.setHeader('Retry-After', String(wait || 5));
@@ -615,6 +616,7 @@ export class WebAccess {
     }
     try {
       const body = webLoginSchema.safeParse(await this.body(request));
+      if (!this.enabled || this.settings !== settings) return this.empty(response, 404);
       if (!body.success) fail('web_bad_request', phrase('service:web.badLogin'));
       this.proof(body.data, address);
       this.sweep();

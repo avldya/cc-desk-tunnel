@@ -56,8 +56,12 @@ export default function Launcher({ signIns }: { signIns: SignIns }) {
   }));
   // What the user has typed or chosen is not replaced by what is offered once it is read.
   const touched = useRef(false);
+  const attempt = useRef(0);
   const change = useCallback((values: Partial<ConnectionForm>) => {
     touched.current = true;
+    attempt.current++;
+    setReport(null);
+    setRestarting(null);
     setForm((current) => ({ ...current, ...values }));
   }, []);
   const [connecting, setConnecting] = useState(false);
@@ -89,6 +93,7 @@ export default function Launcher({ signIns }: { signIns: SignIns }) {
   }, [settingsOpen]);
 
   async function start(next: ConnectionForm) {
+    const own = ++attempt.current;
     setError(null);
     setReport(null);
     setConnecting(true);
@@ -96,6 +101,7 @@ export default function Launcher({ signIns }: { signIns: SignIns }) {
       shown: undefined,
       error: messageOf(failure),
     }));
+    if (attempt.current !== own) return;
     if (result.shown) setError(t('connection:login.otherWindow', { name: result.shown }));
     else if (result.error) setError(result.error);
     // Otherwise the reports tell how it goes.
@@ -120,6 +126,7 @@ export default function Launcher({ signIns }: { signIns: SignIns }) {
     });
   }, []);
   function cancel() {
+    attempt.current++;
     signIns.cancel();
     setConnecting(false);
     setReport(null);
@@ -153,9 +160,12 @@ export default function Launcher({ signIns }: { signIns: SignIns }) {
     fromService && !!direct && upgrade !== direct && !upgrading.step && !connecting;
   useEffect(() => {
     if (!waitingForInstaller) return;
+    let current = true;
+    const own = attempt.current;
     const timer = setTimeout(
       () => {
         void probe().then((result) => {
+          if (!current || own !== attempt.current) return;
           if (result?.status === 'refused') setSince(result);
           else if (result?.status === 'ready') void start(form);
           setAsked((count) => count + 1);
@@ -163,8 +173,11 @@ export default function Launcher({ signIns }: { signIns: SignIns }) {
       },
       refused?.preparing !== null ? 3000 : 15000,
     );
-    return () => clearTimeout(timer);
-  }, [waitingForInstaller, refused?.preparing, asked]);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [waitingForInstaller, refused?.preparing, asked, form, report]);
   // A service that upgraded itself from `restarting` at this window's asking is waited for, and signed in to once
   // it answers as the new version. It is given a few minutes before the window says to connect later.
   const [restarting, setRestarting] = useState<string | null>(null);

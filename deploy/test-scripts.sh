@@ -37,6 +37,8 @@ case "$1 $2" in
   'inspect '*) echo healthy; exit ;;
 esac
 case " $* " in
+  *' start '*) if [[ -n "${FAIL_START_ONCE:-}" && ! -f "$FAIL_START_ONCE" ]]; then touch "$FAIL_START_ONCE"; exit 1; fi ;;
+  *' up '*) if [[ -n "${FAIL_UP_ONCE:-}" && ! -f "$FAIL_UP_ONCE" ]]; then touch "$FAIL_UP_ONCE"; exit 1; fi ;;
   *' build '*) [[ "${FAIL_BUILD:-0}" != 1 ]]; exit ;;
   *' ps '*) echo mock-container ;;
 esac
@@ -90,6 +92,11 @@ FAIL_PULL=1 CC_DESK_TUNNEL_UNPACKED=1 manage upgrade > /dev/null
 test "$(image)" = cc-desk-tunnel:local
 grep -q ' build --pull' "$MOCK_LOG"
 grep -q ' up -d --no-build' "$MOCK_LOG"
+# Failure after the new image was selected restores the original selection and running service.
+deployment 1.2.3 ghcr.io/sun168567/cc-desk-tunnel:1.2.2
+if FAIL_UP_ONCE="$TEMP/failed-up" CC_DESK_TUNNEL_UNPACKED=1 manage upgrade > /dev/null 2>&1; then exit 1; fi
+test "$(image)" = 'ghcr.io/sun168567/cc-desk-tunnel:1.2.2'
+test "$(grep -c ' up -d --no-build' "$MOCK_LOG")" = 2
 # Neither: the deployment stays as it was and nothing restarts.
 for failure in 'FAIL_PULL=1 FAIL_BUILD=1' 'FAIL_PULL=1 CC_DESK_TUNNEL_BUILD=0'; do
   deployment 1.2.3 old:1
@@ -175,6 +182,38 @@ grep -qx "PROXY_CERT_NAME='new.example'" "$data/config/service.env"
 test "$(cat "$data/tls/control.crt")" = new
 grep -q ' up -d --no-build' "$MOCK_LOG"
 test "$(tar -xzOf "$(ls "$backups"/*-before-restore.tar.gz)" ./home/added)" = added
+# Force a failure between two live renames, with production code and a real temporary data tree.
+printf before > "$data/home/marker"
+mkdir -p "$data/unrelated"
+printf kept > "$data/unrelated/marker"
+cat > "$TEMP/bin/mv" <<'MOCK'
+#!/usr/bin/env bash
+if [[ -n "${FAIL_INSTALL_ENTRY:-}" && "${*: -2:1}" == */.ccdt-restore/new/"$FAIL_INSTALL_ENTRY" ]]; then exit 1; fi
+exec /bin/mv "$@"
+MOCK
+chmod +x "$TEMP/bin/mv"
+: > "$MOCK_LOG"
+if FAIL_INSTALL_ENTRY=home manage restore "$archive" --yes > /dev/null 2>&1; then echo 'failed move reported success'; exit 1; fi
+test "$(cat "$data/home/marker")" = before
+test "$(cat "$data/unrelated/marker")" = kept
+test ! -e "$data/.ccdt-restore"
+grep -q ' start$' "$MOCK_LOG"
+# A killed invocation has no EXIT trap. The next command resumes rollback from the journal.
+work="$data/.ccdt-restore"; mkdir -p "$work"/{new,old}
+touch "$work/was-running"; echo saving > "$work/phase"
+mv "$data/home" "$work/old/"
+manage stop > /dev/null
+test "$(cat "$data/home/marker")" = before && test ! -e "$work"
+rm -f "$TEMP/bin/mv"
+# A failed restart after certificate rotation restores both files and leaves other data alone.
+sed -i "s/MODE='nginx'/MODE='fingerprint'/" "$PROXY_DEPLOY_CONFIG"
+printf original-key > "$data/tls/control.key"
+cp "$data/tls/control.crt" "$TEMP/old-cert"
+if FAIL_START_ONCE="$TEMP/first-start" manage renew > /dev/null 2>&1; then exit 1; fi
+cmp "$TEMP/old-cert" "$data/tls/control.crt"
+test "$(cat "$data/tls/control.key")" = original-key
+test "$(cat "$data/home/marker")" = before
+test ! -e "$data/.ccdt-restore"
 # Data of a newer version is not given to an older one.
 deployment 1.2.0
 if manage restore "$archive" --yes > /dev/null 2>&1; then echo 'A newer backup was restored.' >&2; exit 1; fi
@@ -218,6 +257,16 @@ for tool in id chown uname openssl; do
   printf '#!/usr/bin/env bash\n%s\n' "$body" > "$TEMP/bin/$tool"
   chmod +x "$TEMP/bin/$tool"
 done
+# A deployment config nested inside the managed mount stays local through restore.
+nested="$TEMP/nested"
+PROXY_DEPLOY_CONFIG="$nested/admin/deploy.env" manage init --mode nginx --host nested.example --data "$nested" >/dev/null
+PROXY_DEPLOY_CONFIG="$nested/admin/deploy.env" manage backup "$TEMP/nested.tgz" >/dev/null
+echo "LOCAL_SETTING='kept'" >> "$nested/admin/deploy.env"
+PROXY_DEPLOY_CONFIG="$nested/admin/deploy.env" manage restore "$TEMP/nested.tgz" --yes >/dev/null
+grep -qx "LOCAL_SETTING='kept'" "$nested/admin/deploy.env"
+# An invalid init leaves a retryable destination.
+if PROXY_DEPLOY_CONFIG="$TEMP/invalid.env" manage init --mode nginx --host nested.example --data "$TEMP/invalid" --token short > /dev/null 2>&1; then exit 1; fi
+test ! -e "$TEMP/invalid.env" && test ! -e "$TEMP/invalid"
 unset PROXY_DEPLOY_CONFIG
 export CC_DESK_TUNNEL_DIR="$TEMP/installed"
 release 1.3.0

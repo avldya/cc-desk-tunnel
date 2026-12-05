@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { INSTRUCTIONS_LIMIT } from '@cc-desk-tunnel/protocol';
 import { useT } from './i18n.ts';
 import type { ProxyClient } from './client.ts';
@@ -21,22 +21,34 @@ export default function GlobalInstructions({
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [status, setStatus] = useState('');
+  const generation = useRef(0);
+  const edits = useRef(0);
   async function load() {
+    const own = ++generation.current;
+    const before = edits.current;
     setFailure(null);
     setStatus('');
     try {
       const { text, version } = await client.fetch({ type: 'instructions.get' });
+      if (own !== generation.current || edits.current !== before) return;
       setSaved({ text, version });
       setText(text);
     } catch (error) {
+      if (own !== generation.current) return;
       setFailure(error instanceof Error ? error.message : t('settings:instructions.readFailed'));
     }
   }
   useEffect(() => {
+    setSaved(null);
+    setSaving(false);
     void load();
+    return () => {
+      generation.current++;
+    };
   }, [client]);
   async function save() {
     if (!saved) return;
+    const own = ++generation.current;
     setFailure(null);
     setStatus('');
     setSaving(true);
@@ -46,13 +58,15 @@ export default function GlobalInstructions({
         text,
         version: saved.version,
       });
+      if (own !== generation.current) return;
       setSaved({ text: reply.text, version: reply.version });
       setText(reply.text);
       setStatus(t('settings:instructions.saved'));
     } catch (error) {
+      if (own !== generation.current) return;
       setFailure(error instanceof Error ? error.message : t('settings:saveFailed'));
     } finally {
-      setSaving(false);
+      if (own === generation.current) setSaving(false);
     }
   }
   return (
@@ -68,6 +82,7 @@ export default function GlobalInstructions({
           rows={12}
           placeholder={t('settings:instructions.placeholder')}
           onChange={(event) => {
+            edits.current++;
             setText(event.target.value);
             setStatus('');
           }}

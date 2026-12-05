@@ -10,6 +10,8 @@ declare global {
       calls: unknown[][];
       progress: (step: Step) => void;
       fail: (message: string) => void;
+      finishProbe?: () => void;
+      starts?: number;
     };
   }
 }
@@ -56,6 +58,7 @@ async function refusedBy(
             signIn: true,
           }),
           startSignIn: async () => {
+            window.upgradeTest.starts = (window.upgradeTest.starts ?? 0) + 1;
             setTimeout(() =>
               signIn({
                 status: 'disconnected',
@@ -89,6 +92,10 @@ async function refusedBy(
           },
           probeService: async () => {
             calls.push(['probe']);
+            if (probe === 'deferred')
+              return new Promise((resolve) => {
+                window.upgradeTest.finishProbe = () => resolve({ status: 'ready' });
+              });
             return probe;
           },
         },
@@ -175,6 +182,20 @@ test('a service still fetching the installer is asked again until it holds it, a
   await expect(page.getByRole('button', { name: '升级客户端到 9.9.9' })).toBeVisible();
   await expect(page.getByRole('alert')).not.toContainText('正在下载');
   expect((await calls(page)).filter(([call]) => call === 'probe')).toHaveLength(1);
+});
+
+test('editing the address retires an in-flight installer probe before it can start a sign-in', async ({
+  page,
+}) => {
+  await page.clock.install();
+  await refusedBy(page, { release: null, preparing: 0.4 }, 'deferred');
+  await expect(page.getByRole('alert')).toBeVisible();
+  await page.clock.fastForward(3500);
+  await expect.poll(() => calls(page)).toContainEqual(['probe']);
+  await page.getByLabel('服务地址', { exact: true }).fill('wss://another.test/ws');
+  await page.evaluate(() => window.upgradeTest.finishProbe!());
+  await expect.poll(() => page.evaluate(() => window.upgradeTest.starts)).toBe(1);
+  await expect(page.getByLabel('服务地址', { exact: true })).toHaveValue('wss://another.test/ws');
 });
 
 test('a refused Mac downloads the server version from GitHub at sign-in, without waiting for the server', async ({

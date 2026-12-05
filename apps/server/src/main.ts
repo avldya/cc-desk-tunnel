@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createProxyServer } from './server.ts';
 import { existsSync, rmSync } from 'node:fs';
@@ -78,7 +78,9 @@ if (native && options.claude && process.platform === 'linux') {
 const server = createProxyServer(options);
 console.log(`Proxy ${native ? 'native' : 'simulation'} service: ${await server.listen(port)}`);
 // The entry script counts starts of an upgraded program and gives up on it after three that did not get here.
-if (programDir) rmSync(join(programDir, 'attempts'), { force: true });
+// An image fallback becoming healthy does not make the failed program healthy.
+if (programDir && resolve(import.meta.dirname, '../../../..') === resolve(programDir))
+  rmSync(join(programDir, 'attempts'), { force: true });
 let stopping = false;
 async function stop() {
   if (stopping) return;

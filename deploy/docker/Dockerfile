@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Ubuntu's image already supplies uid 1000; use a dedicated unprivileged identity.
 RUN userdel -r ubuntu && useradd --uid 1000 --create-home --shell /bin/bash ccdesktunnel
 
-FROM base AS build
+FROM base AS workspace
 # Legacy Docker builders create WORKDIR as root, even after USER.
 RUN install -d -o ccdesktunnel -g ccdesktunnel /app
 COPY scripts/install-linux.sh /tmp/install-linux.sh
@@ -23,6 +23,7 @@ COPY --chown=ccdesktunnel:ccdesktunnel apps/server/package.json apps/server/pack
 COPY --chown=ccdesktunnel:ccdesktunnel apps/desktop/package.json apps/desktop/package.json
 COPY --chown=ccdesktunnel:ccdesktunnel packages/i18n/package.json packages/i18n/package.json
 COPY --chown=ccdesktunnel:ccdesktunnel packages/protocol/package.json packages/protocol/package.json
+FROM workspace AS build
 # Building node-pty downloads Node's headers, which now and then breaks off; it is tried a second time.
 RUN install() { npm ci --omit=dev --workspace=@cc-desk-tunnel/server --workspace=@cc-desk-tunnel/protocol; } \
     && { install || { sleep 20 && install; }; } \
@@ -34,15 +35,21 @@ COPY --chown=ccdesktunnel:ccdesktunnel packages/protocol/src packages/protocol/s
 # A source checkout builds the shared UI; a release archive already contains it, and its build is used even with
 # older sources beside it (manage.sh drops it when the checkout has moved on).
 # Build-time frontend dependencies never enter the runtime stage.
-FROM build AS web-build
+FROM workspace AS web-build
+# Install the renderer in a clean tree. npm ci removes existing dependencies,
+# which would otherwise require deleting the server stage's lower-layer files.
+COPY --chown=ccdesktunnel:ccdesktunnel packages/i18n/src packages/i18n/src
+COPY --chown=ccdesktunnel:ccdesktunnel packages/protocol/src packages/protocol/src
 COPY --chown=ccdesktunnel:ccdesktunnel CHANGELOG.md ./
 COPY --chown=ccdesktunnel:ccdesktunnel apps/desktop apps/desktop
 COPY --chown=ccdesktunnel:ccdesktunnel apps/server apps/server
 COPY --chown=ccdesktunnel:ccdesktunnel scripts scripts
+# On the pinned Linux Node 24 runtime, V8's optimizing JIT can abort while
+# executing Babel's React compiler. Limit the build process to the baseline JIT.
 # The help goes with the client, as Markdown for Claude to read (scripts/help-markdown.mjs).
 RUN if [ ! -s apps/server/web/index.html ] && [ -f apps/desktop/src/main.tsx ]; then \
       ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --include=dev --workspace=@cc-desk-tunnel/desktop --workspace=@cc-desk-tunnel/i18n --workspace=@cc-desk-tunnel/protocol \
-      && node node_modules/vite/bin/vite.js build --config apps/desktop/vite.config.ts --outDir ../server/web --emptyOutDir \
+      && node --max-opt=1 node_modules/vite/bin/vite.js build --config apps/desktop/vite.config.ts --outDir ../server/web --emptyOutDir \
       && if [ -f scripts/help-markdown.mjs ]; then node scripts/help-markdown.mjs apps/server/help; fi; \
     fi && test -s apps/server/web/index.html && mkdir -p apps/server/help
 

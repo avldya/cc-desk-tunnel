@@ -249,6 +249,7 @@
     "unreachable": "Can’t reach the server: {{reason}}"
   },
   "files": {
+    "cycle": "A directory link leads back to an ancestor at {{path}}.",
     "cancelled": "Cancelled",
     "missing": "The file or folder doesn’t exist.",
     "protected": "Permission denied. The server’s keys, sign-in credentials and data are protected and can’t be read or changed.",

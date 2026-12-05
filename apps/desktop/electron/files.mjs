@@ -1,6 +1,16 @@
 import { execFile } from 'node:child_process';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -38,11 +48,26 @@ const parent = (target, file) =>
 const baseName = (target, file) =>
   target === 'local' ? path.basename(file) : path.posix.basename(file);
 
-const call = (run) =>
-  new Promise((resolve, reject) => run((error, value) => (error ? reject(error) : resolve(value))));
+const call = (run, signal) =>
+  new Promise((resolve, reject) => {
+    const abort = () => reject(cancelled());
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    const done = (error, value) => {
+      signal?.removeEventListener('abort', abort);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    try {
+      run(done);
+    } catch (error) {
+      done(error);
+    }
+  });
 
 // The same few operations on this computer's files and over SFTP.
 const localFiles = {
+  realpath,
   async list(directory) {
     const names = await readdir(directory);
     const entries = await Promise.all(
@@ -98,6 +123,7 @@ const localFiles = {
 
 function sftpFiles(sftp) {
   const files = {
+    realpath: (file) => call((done) => sftp.realpath(file, done)),
     async list(directory) {
       const items = await call((done) => sftp.readdir(directory, done));
       return Promise.all(
@@ -289,14 +315,17 @@ export function createFiles({ open }) {
   async function copy({ from, to, conflict = 'replace', progress = () => {}, signal }) {
     if (signal?.aborted) throw cancelled();
     const own = [];
+    let temporary;
     // The copy's own SFTP sessions, which stopping it ends.
     async function own_(target) {
+      if (signal?.aborted) throw cancelled();
       if (target === 'local') return null;
       const sftp = await openSftp(target);
       own.push(sftp);
+      if (signal?.aborted) throw cancelled();
       return sftp;
     }
-    const stop = () => own.forEach((sftp) => sftp.end());
+    const stop = () => own.splice(0).forEach((sftp) => sftp.end());
     signal?.addEventListener('abort', stop, { once: true });
     try {
       const source = await own_(from.target);
@@ -305,14 +334,20 @@ export function createFiles({ open }) {
       const write = destination ? sftpFiles(destination) : localFiles;
       // What is to be copied, files with their sizes, each with where it goes.
       const plan = [];
+      const ancestors = new Set();
       async function walk(file, into) {
+        if (signal?.aborted) throw cancelled();
         const info = await read.stat(file);
         const target = join(to.target, into, baseName(from.target, file));
         if (info.kind === 'directory') {
+          const actual = await read.realpath(file);
+          if (ancestors.has(actual)) throw failure('desktop:files.cycle', { path: file });
+          ancestors.add(actual);
           plan.push({ directory: target });
           for (const entry of await read.list(file))
             if (entry.kind === 'directory' || entry.kind === 'file' || entry.target)
               await walk(join(from.target, file, entry.name), target);
+          ancestors.delete(actual);
         } else plan.push({ file, target, size: info.size });
       }
       for (const file of from.paths) await walk(file, to.dir);
@@ -321,18 +356,21 @@ export function createFiles({ open }) {
       let last = 0;
       const tell = (name, force) => {
         const now = Date.now();
-        if (!force && now - last < 100) return;
+        if (signal?.aborted || (!force && now - last < 100)) return;
         last = now;
         progress({ done, total, name });
       };
-      let temporary;
       for (const item of plan) {
         if (signal?.aborted) throw cancelled();
         if (item.directory) {
-          await write.mkdir(item.directory).catch(() => {});
+          await write.mkdir(item.directory).catch(async (error) => {
+            if ((await write.stat(item.directory).catch(() => null))?.kind !== 'directory')
+              throw error;
+          });
           continue;
         }
         const existing = await write.stat(item.target).catch(() => null);
+        if (signal?.aborted) throw cancelled();
         let start = 0;
         if (existing) {
           if (conflict === 'skip') {
@@ -346,7 +384,7 @@ export function createFiles({ open }) {
           done += count;
           tell(name);
         };
-        if (start === item.size) {
+        if (conflict === 'resume' && existing?.kind === 'file' && existing.size === item.size) {
           done += item.size;
         } else if (start > 0 || (source && destination)) {
           // Resuming, or between two targets that are not this computer: the stream's way, from where it stopped.
@@ -354,16 +392,25 @@ export function createFiles({ open }) {
             // Through a file here, so that both legs go at SFTP's parallel speed.
             temporary ??= await mkdtemp(path.join(tmpdir(), 'cc-desk-tunnel-copy-'));
             const between = path.join(temporary, 'part');
-            await call((done_) =>
-              source.fastGet(item.file, between, { step: (_all, chunk) => step(chunk / 2) }, done_),
+            await call(
+              (done_) =>
+                source.fastGet(
+                  item.file,
+                  between,
+                  { step: (_all, chunk) => step(chunk / 2) },
+                  done_,
+                ),
+              signal,
             );
-            await call((done_) =>
-              destination.fastPut(
-                between,
-                item.target,
-                { step: (_all, chunk) => step(chunk / 2) },
-                done_,
-              ),
+            await call(
+              (done_) =>
+                destination.fastPut(
+                  between,
+                  item.target,
+                  { step: (_all, chunk) => step(chunk / 2) },
+                  done_,
+                ),
+              signal,
             );
             await rm(between, { force: true });
           } else {
@@ -396,7 +443,6 @@ export function createFiles({ open }) {
         }
         tell(name, true);
       }
-      if (temporary) await rm(temporary, { recursive: true, force: true });
       return { files: plan.filter((item) => item.file).length, bytes: total };
     } catch (error) {
       if (signal?.aborted) throw cancelled();
@@ -404,6 +450,7 @@ export function createFiles({ open }) {
     } finally {
       signal?.removeEventListener('abort', stop);
       stop();
+      if (temporary) await rm(temporary, { recursive: true, force: true, maxRetries: 3 });
     }
   }
   return {

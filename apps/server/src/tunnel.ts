@@ -396,6 +396,7 @@ export class Tunnel {
   private pairMs: number;
   private probe: NonNullable<TunnelOptions['probe']>;
   private listener?: Server;
+  private binding?: Promise<void>;
   private carrier?: { socket: WebSocket; session: ClientHttp2Session };
   // Connections waiting for a carrier, with where they go, and those joined to a stream: SSH's, local MCP's,
   // and the user forwards' each keep an independent budget so none can crowd out another.
@@ -415,6 +416,7 @@ export class Tunnel {
     this.unexpectedClose = unexpectedClose;
   }
   async start(): Promise<Extract<ServerMessage, { type: 'tunnel.offer' }>> {
+    if (this.binding || this.controller.signal.aborted) throw new Error('Inactive tunnel');
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     // Nothing is read from an SSH connection until its stream is there to take it. Each way of it ends on its own
     // (`allowHalfOpen`): the end of what `ssh` sends does not end what the device sends back.
@@ -422,13 +424,14 @@ export class Tunnel {
       this.carry(socket),
     );
     this.listener = listener;
-    await new Promise<void>((resolve, reject) => {
+    this.binding = new Promise<void>((resolve, reject) => {
       listener.once('error', reject);
       listener.listen(0, '127.0.0.1', () => {
         listener.off('error', reject);
         resolve();
       });
     });
+    await this.binding;
     listener.on('error', () => {
       if (!this.controller.signal.aborted) this.unexpectedClose();
     });
@@ -468,6 +471,10 @@ export class Tunnel {
   }
   private open(socket: Socket, target: string) {
     const open = this.bucket(target);
+    if (open.size >= MAX_CHANNELS || socket.destroyed) {
+      socket.destroy();
+      return;
+    }
     open.add(socket);
     socket.once('close', () => open.delete(socket));
     let stream: ClientHttp2Stream;
@@ -602,6 +609,7 @@ export class Tunnel {
     if (this.closePromise) return this.closePromise;
     this.controller.abort();
     this.closePromise = (async () => {
+      await this.binding?.catch(() => {});
       const listener = this.listener;
       const closed = listener?.listening
         ? new Promise<void>((resolve) => listener.close(() => resolve()))
@@ -617,6 +625,7 @@ export class Tunnel {
       this.carrier?.session.destroy();
       await closed;
       this.ssh = undefined;
+      this.credentials = undefined;
       rmSync(this.directory, { recursive: true, force: true });
     })();
     return this.closePromise;
@@ -662,13 +671,19 @@ export class Door {
   // connection whose other end stays open would otherwise keep the listener from closing.
   private taken = new Set<Socket>();
   private closed = false;
+  private opening?: Promise<void>;
+  private closing?: Promise<void>;
   constructor(options: TunnelOptions, dataDir: string, device: string) {
     this.directory = join(dataDir, 'devices', device);
     this.filesDirectory = join(dataDir, DEVICE_FILES, device);
     this.holdMs = options.holdMs ?? 60000;
     this.mcpHoldMs = options.mcpHoldMs ?? 5000;
   }
-  async start() {
+  start() {
+    if (this.closed) return Promise.reject(new Error('Door closed'));
+    return (this.opening ??= this.listen());
+  }
+  private async listen() {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const listen = (allowHalfOpen: boolean, handler: (socket: Socket) => void) =>
       new Promise<Server>((resolve, reject) => {
@@ -683,6 +698,7 @@ export class Door {
     const listener = await listen(true, (socket) => this.incoming(socket));
     this.listener = listener;
     this.port = (listener.address() as AddressInfo).port;
+    if (this.closed) return;
     try {
       // MCP traffic is HTTP/1.1, which does not use TCP half-close: closing the client socket on abort or
       // disconnect must close the server-side socket promptly so cancellation reaches the device's MCP hub.
@@ -811,10 +827,16 @@ export class Door {
   get ready() {
     return !!this.tunnel?.ssh;
   }
-  async close() {
-    if (this.closed) return;
+  close() {
+    return (this.closing ??= this.shutdown());
+  }
+  private async shutdown() {
     this.closed = true;
     this.tunnel = undefined;
+    // A reconnect may create the next door for this device while the old sockets drain.
+    rmSync(this.directory, { recursive: true, force: true });
+    rmSync(this.filesDirectory, { recursive: true, force: true });
+    await this.opening?.catch(() => {});
     const closeListener = (server?: Server) =>
       server?.listening ? new Promise<void>((resolve) => server.close(() => resolve())) : undefined;
     const closed = Promise.all([closeListener(this.listener), closeListener(this.mcpListener)]);
@@ -824,7 +846,5 @@ export class Door {
     this.heldMcp.clear();
     for (const socket of this.taken) socket.destroy();
     await closed;
-    rmSync(this.directory, { recursive: true, force: true });
-    rmSync(this.filesDirectory, { recursive: true, force: true });
   }
 }

@@ -1028,6 +1028,7 @@ export type Resources = {
       unreachable: '连不上服务端：{{reason}}';
     };
     files: {
+      cycle: '目录链接指向了上级目录，无法继续复制：{{path}}。';
       cancelled: '已取消';
       missing: '文件或文件夹不存在。';
       protected: '没有权限。服务端的密钥、登录凭据和服务数据受保护，不能读取或修改。';
@@ -2885,6 +2886,7 @@ export type Resources = {
   service: {
     failed: '服务处理失败。';
     request: {
+      busy: '此连接正在处理的请求过多，请等待已有请求完成后重试。';
       conflict: '请求 ID 已被其他内容使用。';
       browserUnsupported: '浏览器不支持这项操作，请使用桌面客户端。';
     };
@@ -2923,6 +2925,7 @@ export type Resources = {
       toolSkipped: '模拟工具未执行。';
     };
     account: {
+      changing: '请等待 Claude 账号变更完成后再试。';
       busy: '请先结束原生运行或终端，再管理账号。';
       loginEnded: '登录流程已结束，请重新获取链接。';
       cancelLoginFirst: '请先取消正在进行的浏览器登录。';
@@ -5170,6 +5173,7 @@ export type Messages = {
   'desktop:service.noNewer': Record<string, never>;
   'desktop:service.closed': Record<string, never>;
   'desktop:service.unreachable': { reason: Value };
+  'desktop:files.cycle': { path: Value };
   'desktop:files.cancelled': Record<string, never>;
   'desktop:files.missing': Record<string, never>;
   'desktop:files.protected': Record<string, never>;
@@ -6330,6 +6334,7 @@ export type Messages = {
   'schedules:intro.policy': Record<string, never>;
   'schedules:intro.file': { path: Value };
   'service:failed': Record<string, never>;
+  'service:request.busy': Record<string, never>;
   'service:request.conflict': Record<string, never>;
   'service:request.browserUnsupported': Record<string, never>;
   'service:connection.unauthorized': Record<string, never>;
@@ -6358,6 +6363,7 @@ export type Messages = {
   'service:simulation.noSettings': Record<string, never>;
   'service:simulation.noInstructions': Record<string, never>;
   'service:simulation.toolSkipped': Record<string, never>;
+  'service:account.changing': Record<string, never>;
   'service:account.busy': Record<string, never>;
   'service:account.loginEnded': Record<string, never>;
   'service:account.cancelLoginFirst': Record<string, never>;
