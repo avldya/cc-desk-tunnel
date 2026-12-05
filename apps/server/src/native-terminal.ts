@@ -3,6 +3,8 @@ import type { IPty } from 'node-pty';
 import type { Session, TerminalActivity } from '@cc-desk-tunnel/protocol';
 import type { ClaudeOptions } from './claude.ts';
 import { cliDefaults, sshPath } from './claude.ts';
+import { DomainError } from './errors.ts';
+import { phrase } from '@cc-desk-tunnel/i18n';
 import { sessionPrompt } from './session-prompt.ts';
 import type { SessionMcpPrompt } from './session-prompt.ts';
 import type { Execution } from './device-terms.ts';
@@ -169,6 +171,7 @@ export class NativeTerminal {
   private status?: (activity: TerminalActivity) => void;
   private statusTail = '';
   private reported?: TerminalActivity;
+  private submission: Promise<void> = Promise.resolve();
   constructor(
     file: string,
     args: string[],
@@ -344,6 +347,28 @@ export class NativeTerminal {
   }
   write(text: string) {
     if (!this.exited && !this.closing) this.process.write(text);
+  }
+  // Text entered as a person at the terminal would, then Enter: a line as typed, several lines, tabs or a long text as a
+  // terminal pastes them, which is how the CLI takes in pasted text. Control characters are left out, lest one end the
+  // pasting or act as a key. Enter follows a moment later, once the CLI took the text in.
+  submit(text: string, check = () => {}) {
+    const submit = this.submission.then(async () => {
+      const writable = () => {
+        check();
+        if (this.closing || this.exited)
+          throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
+        if (this.reported === 'waiting')
+          throw new DomainError('terminal_waiting', phrase('service:terminal.waiting'));
+      };
+      writable();
+      const clean = text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+      this.write(/[\n\t]/.test(clean) || clean.length > 200 ? `\x1b[200~${clean}\x1b[201~` : clean);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      writable();
+      this.write('\r');
+    });
+    this.submission = submit.catch(() => {});
+    return submit;
   }
   resize(cols: number, rows: number) {
     if (!this.exited && !this.closing && (this.cols !== cols || this.rows !== rows)) {

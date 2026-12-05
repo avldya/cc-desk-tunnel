@@ -54,6 +54,7 @@ import type {
   Device,
   EventPayload,
   TerminalActivity,
+  TerminalActor,
   Fragment,
   ServerMessage,
   Session,
@@ -225,6 +226,8 @@ type Terminal = {
   sessionId: string;
   // The connection showing it. The terminal outlives a lost connection by `graceMs`.
   owner?: Peer;
+  // Another connection that ended it, which the one showing it is told of.
+  closedBy?: Peer;
   device: string;
   process?: NativeTerminal;
   idle?: ReturnType<typeof setTimeout>;
@@ -245,7 +248,9 @@ type Terminal = {
     heard: Promise<void>;
     activity?: TerminalActivity;
     at: string;
+    // The connection showing it and the name of its computer, as the session tells them.
     connectionId: string;
+    holder: string;
     elsewhere?: boolean;
     toldElsewhere?: boolean;
     // The native session held no message when last looked at.
@@ -678,6 +683,11 @@ export function createProxyServer(options: ServerOptions) {
     if (login || loggingOut)
       throw new DomainError('native_busy', phrase('service:account.changing'));
   }
+  // A connection as the one showing a terminal it took or ended is told of it.
+  const actor = (peer: Peer): TerminalActor => ({
+    name: peer.name,
+    ...(peer.browser ? { browser: true } : {}),
+  });
   function track(task: Promise<unknown>, group = tasks) {
     const settled = task.catch(() => {
       if (!closing) console.warn('A background service operation failed.');
@@ -1142,20 +1152,47 @@ export function createProxyServer(options: ServerOptions) {
       mutations.delete(command.sessionId);
     }
   }
+  // Any connection ends it, as any stops a run: a terminal left open on one computer would hold the session from the
+  // rest. It answers once the terminal's turns are recorded, for the session to be taken up at once; one that ended
+  // already, by another hand meanwhile, is done.
   async function closeTerminal(peer: Peer, command: CommandOf<'terminal.close'>) {
     const terminal = terminals.get(command.sessionId);
-    if (!terminal || terminal.id !== command.terminalId)
-      throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
-    if (terminal.owner !== peer)
-      throw new DomainError('not_owner', phrase('service:terminal.notOwner'));
+    if (!terminal || terminal.id !== command.terminalId) return;
+    if (terminal.owner !== peer) terminal.closedBy ??= peer;
     await terminal.process?.close();
+  }
+  // A window's message to the CLI of the terminal holding the session. Not while the CLI waits on a choice, which the
+  // text would answer.
+  async function sendToTerminal(command: CommandOf<'terminal.send'>) {
+    const terminal = terminals.get(command.sessionId);
+    if (
+      !terminal?.process ||
+      terminal.process.closing ||
+      terminal.process.exited ||
+      terminal.id !== command.terminalId
+    )
+      throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
+    const check = () => {
+      assertNativeStart();
+      if (mutations.has(command.sessionId))
+        throw new DomainError('session_busy', phrase('service:session.updating'));
+      if (terminal.continued.activity === 'waiting')
+        throw new DomainError('terminal_waiting', phrase('service:terminal.waiting'));
+    };
+    check();
+    await terminal.process.submit(command.text, check);
   }
   // The terminal occupies its session like a run does, so other connections see it as busy.
   async function openTerminal(peer: Peer, command: CommandOf<'terminal.open'>, session: Session) {
     if (!options.claude)
       throw new DomainError('native_unavailable', phrase('service:simulation.noTerminal'));
     const running = terminals.get(command.sessionId);
-    if (running?.process?.closing || running?.process?.exited)
+    // A ccdt back from a lost connection shows its terminal again, and does not take the session up anew once it ended.
+    if (
+      (command.terminalId && running?.id !== command.terminalId) ||
+      running?.process?.closing ||
+      running?.process?.exited
+    )
       throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
     if (running?.process) return attachTerminal(peer, running, command);
     assertNativeStart();
@@ -1184,6 +1221,7 @@ export function createProxyServer(options: ServerOptions) {
         activity: 'idle',
         at: new Date().toISOString(),
         connectionId: peer.id,
+        holder: peer.name,
         recordOffset: 0,
         transcript: new TerminalTranscript((payload, at) => terminalEvent(current, payload, at)),
       },
@@ -1320,6 +1358,9 @@ export function createProxyServer(options: ServerOptions) {
               sessionId: current.sessionId,
               terminalId: current.id,
               exitCode,
+              ...(current.closedBy && current.closedBy !== current.owner
+                ? { by: actor(current.closedBy) }
+                : {}),
             });
           terminals.delete(current.sessionId);
           // What the terminal's CLI did not compact before it ended is the service's again.
@@ -1335,6 +1376,7 @@ export function createProxyServer(options: ServerOptions) {
           surface: 'terminal',
           activity: current.continued.activity,
           connectionId: peer.id,
+          holder: peer.name,
         },
         { quiet: true },
       );
@@ -1361,11 +1403,35 @@ export function createProxyServer(options: ServerOptions) {
     terminal: Terminal,
     command: CommandOf<'terminal.open'>,
   ) {
-    const { sessionId, id: terminalId } = terminal;
+    const { sessionId, id: terminalId, continued } = terminal;
     if (terminal.owner && terminal.owner !== peer)
-      send(terminal.owner, { type: 'terminal.detached', sessionId, terminalId, reason: 'taken' });
+      send(terminal.owner, {
+        type: 'terminal.detached',
+        sessionId,
+        terminalId,
+        reason: 'taken',
+        by: actor(peer),
+      });
     terminal.owner = peer;
     clearTimeout(terminal.idle);
+    if (continued.connectionId !== peer.id) {
+      continued.connectionId = peer.id;
+      continued.holder = peer.name;
+      record(
+        sessionId,
+        terminalId,
+        {
+          type: 'run.status',
+          status: 'running',
+          surface: 'terminal',
+          activity: continued.activity,
+          connectionId: peer.id,
+          holder: peer.name,
+        },
+        { quiet: true },
+      );
+      updated(sessionId);
+    }
     send(peer, { type: 'terminal.opened', sessionId, terminalId });
     await terminal.process!.attach(command.cols, command.rows);
   }
@@ -1415,6 +1481,7 @@ export function createProxyServer(options: ServerOptions) {
           surface: 'terminal',
           activity,
           connectionId: continued.connectionId,
+          holder: continued.holder,
         });
         updated(terminal.sessionId);
       })
@@ -1623,8 +1690,8 @@ export function createProxyServer(options: ServerOptions) {
   // a copy after a message and only knows the source's message IDs, so stopping before a message takes two
   // copies: one through that message, then one of it up to the entry before its last.
   const pendingForks = new Map<string, { input: string; result: Promise<string> }>();
-  function assertMutationAvailable() {
-    if (options.claude && (runs.size || terminals.size || mutations.size))
+  function assertMutationAvailable(idleSource?: Terminal) {
+    if (options.claude && (runs.size || terminals.size > (idleSource ? 1 : 0) || mutations.size))
       throw new DomainError('native_busy', phrase('service:session.updating'));
   }
   async function fork(
@@ -1633,19 +1700,35 @@ export function createProxyServer(options: ServerOptions) {
     session: Session,
     input: string,
   ) {
-    if (session.activeRun)
+    const terminal = terminals.get(command.sessionId);
+    const isIdleSource = () =>
+      terminal?.process &&
+      !terminal.process.closing &&
+      !terminal.process.exited &&
+      terminals.get(command.sessionId) === terminal &&
+      terminal.continued.activity === 'idle' &&
+      session.activeRun?.id === terminal.id;
+    if ((terminal || session.activeRun) && !isIdleSource())
       throw new DomainError('run_active', phrase('service:session.forkRunActive'));
-    assertMutationAvailable();
+    assertMutationAvailable(terminal);
     const place = { device: deviceOf(peer), projectPath: command.projectPath };
-    const before = command.beforeMessageId
-      ? store.forkPoint(command.sessionId, command.beforeMessageId)
-      : undefined;
     const { title } = command;
     let id: string = randomUUID();
     let resumable = false;
     let uncommittedDir: string | undefined;
     mutations.set(command.sessionId, 'session');
     try {
+      // Reserve the mutation before awaiting transcript import. The PTY can still
+      // change independently while the SDK copies its native session.
+      if (terminal) {
+        await terminal.continued.heard;
+        if (!isIdleSource())
+          throw new DomainError('run_active', phrase('service:session.forkRunActive'));
+      }
+      const offset = terminal?.continued.offset;
+      const before = command.beforeMessageId
+        ? store.forkPoint(command.sessionId, command.beforeMessageId)
+        : undefined;
       if (options.claude && store.hasNativeContext(command.sessionId)) {
         const dir = nativeDirectory(store.directory, nativeRoot(command.sessionId));
         uncommittedDir = dir;
@@ -1670,6 +1753,8 @@ export function createProxyServer(options: ServerOptions) {
           }
         }
       }
+      if (terminal && (!isIdleSource() || terminal.continued.offset !== offset))
+        throw new DomainError('run_active', phrase('service:session.forkRunActive'));
       const created = store.fork(
         command.requestId,
         command.sessionId,
@@ -1681,7 +1766,24 @@ export function createProxyServer(options: ServerOptions) {
         input,
       );
       uncommittedDir = undefined;
-      broadcast({ type: 'session.updated', session: created });
+      // A copy has the terminal's turns so far, not the terminal: they end there, as they will once the terminal does.
+      const held = session.activeRun;
+      if (
+        held?.surface === 'terminal' &&
+        store.get(created.id).events.some((event) => event.runId === held.id)
+      )
+        record(
+          created.id,
+          held.id,
+          {
+            type: 'run.status',
+            status: 'completed',
+            surface: 'terminal',
+            connectionId: held.connectionId,
+          },
+          { quiet: true, untold: true },
+        );
+      broadcast({ type: 'session.updated', session: store.get(created.id).session });
       announceProjects();
       return created.id;
     } catch (error) {
@@ -1927,7 +2029,7 @@ export function createProxyServer(options: ServerOptions) {
           (!command.projectPath || command.projectPath === session.projectPath),
       );
       if (existing) return existing.id;
-      if (mutations.has(command.sessionId) || terminals.has(command.sessionId))
+      if (mutations.has(command.sessionId))
         throw new DomainError('session_busy', phrase('service:session.updating'));
       assertNativeStart();
       const result = fork(peer, command, store.get(command.sessionId).session, input);
@@ -2186,6 +2288,9 @@ export function createProxyServer(options: ServerOptions) {
         return command.sessionId;
       case 'terminal.close':
         await closeTerminal(peer, command);
+        return command.sessionId;
+      case 'terminal.send':
+        await sendToTerminal(command);
         return command.sessionId;
       case 'terminal.open':
         await openTerminal(peer, command, session);

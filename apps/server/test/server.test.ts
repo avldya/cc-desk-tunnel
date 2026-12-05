@@ -1295,6 +1295,71 @@ test('forking copies a session whole or up to a message, and leaves the original
   assert.ok(busy.type === 'response' && !busy.ok && busy.code === 'run_active');
 });
 
+test(
+  'an idle terminal forks once, hands over, and cannot be revived by its old ID',
+  { skip: process.platform !== 'linux', timeout: 20_000 },
+  async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'ccdt-terminal-fork-'));
+    const executable = join(directory, 'terminal-fixture');
+    writeFileSync(executable, '#!/bin/sh\nexec cat\n', { mode: 0o700 });
+    const config = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(directory, 'config');
+    const server = createProxyServer({
+      token,
+      dataDir: directory,
+      claude: { executable },
+      tunnel: {},
+      reverseProxy: true,
+      files: false,
+    });
+    const clients: Client[] = [];
+    t.after(async () => {
+      for (const peer of clients) peer.socket.terminate();
+      await server.close();
+      if (config === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = config;
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const url = await server.listen(0);
+    const first = new Client(url),
+      other = new Client(url);
+    clients.push(first, other);
+    await Promise.all([first.open(), other.open()]);
+    const made = await first.request({ type: 'server.session.create', title: 'terminal source' });
+    assert.ok(made.type === 'response' && made.ok && made.sessionId);
+    const sessionId = made.sessionId;
+    const open = { type: 'terminal.open', sessionId, cols: 80, rows: 24 };
+    const response = await first.request(open);
+    assert.ok(response.type === 'response' && response.ok, JSON.stringify(response));
+    const terminalId = server.store.get(sessionId).session.activeRun!.id;
+    const fork = { type: 'session.fork', requestId: randomUUID(), sessionId, title: 'snapshot' };
+    first.send(fork);
+    other.send(fork);
+    const copies = await Promise.all(
+      clients.map((peer) =>
+        peer.wait((m) => m.type === 'response' && m.requestId === fork.requestId),
+      ),
+    );
+    const copy = copies[0];
+    assert.ok(copy.type === 'response' && copy.ok && copy.sessionId, JSON.stringify(copy));
+    assert.ok(copies[1].type === 'response' && copies[1].sessionId === copy.sessionId);
+    assert.equal(server.store.get(copy.sessionId).session.activeRun, null);
+    assert.equal(server.store.get(sessionId).session.activeRun?.id, terminalId);
+    const sent = await other.request({
+      type: 'terminal.send',
+      sessionId,
+      terminalId,
+      text: 'hello',
+    });
+    assert.ok(sent.type === 'response' && sent.ok);
+    const close = await other.request({ type: 'terminal.close', sessionId, terminalId });
+    assert.ok(close.type === 'response' && close.ok);
+    const reconnect = await first.request({ ...open, terminalId });
+    assert.ok(reconnect.type === 'response' && reconnect.code === 'terminal_inactive');
+    assert.equal(server.store.get(sessionId).session.activeRun, null);
+  },
+);
+
 test('offline mode cannot open a native terminal or accept unauthenticated terminal controls', async (t) => {
   const f = await fixture(t);
   const client = await f.connect();

@@ -486,3 +486,34 @@ test('a terminal that ends says the native session is on record, in the page a c
   });
   assert.equal(nativeContext(session.id, undefined).persisted, false);
 });
+
+// As tried against CLI 2.1.321: a line written whole shows and is sent as one typed; several lines go in as a terminal
+// pastes them, which the CLI shows as it shows text pasted; Enter comes after, by itself.
+test("a window's message is entered in the CLI as typed or pasted, then sent", async () => {
+  const f = fixture();
+  await f.terminal.submit('看一下 README');
+  await f.terminal.submit('第一行\r\n第二行\x1b[201~\x07');
+  await f.terminal.submit('长'.repeat(201));
+  assert.deepEqual(f.input, [
+    '看一下 README',
+    '\r',
+    '\x1b[200~第一行\n第二行[201~\x1b[201~',
+    '\r',
+    `\x1b[200~${'长'.repeat(201)}\x1b[201~`,
+    '\r',
+  ]);
+  await f.terminal.close();
+});
+
+test('terminal messages remain separate and a newly waiting CLI does not receive Enter', async () => {
+  const f = fixture(undefined, () => {});
+  await Promise.all([f.terminal.submit('one'), f.terminal.submit('two')]);
+  assert.deepEqual(f.input, ['one', '\r', 'two', '\r']);
+  const interrupted = f.terminal.submit('three');
+  await Promise.resolve();
+  f.data('\x1b]7501;state=blocked:app=claude-code:kind=permission\x07');
+  await assert.rejects(interrupted, { code: 'terminal_waiting' });
+  assert.deepEqual(f.input, ['one', '\r', 'two', '\r', 'three']);
+  await f.terminal.close();
+  await assert.rejects(f.terminal.submit('late'), { code: 'terminal_inactive' });
+});

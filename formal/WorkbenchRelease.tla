@@ -14,7 +14,7 @@ Client == /\ UNCHANGED <<<<run,terminal,mutation,account,upgrade>>,<<phase,point
            H!Ack \/ H!SendPart \/ H!Response \/ \E s \in Sessions : H!Select(s))
 Send(s) == /\ IdleService /\ selected = s /\ H!UserSend /\ A!Start(s) /\ UNCHANGED <<phase,pointed,verified,attempts,boot,healthy>>
 Admission == /\ IdleService /\ UNCHANGED <<<<phase,pointed,verified,attempts,boot,healthy>>,<<link,selected,page,pending,sent,ack,applied,delivery>>>>
-             /\ (A!Account \/ \E s \in Sessions : A!Open(s) \/ A!Change(s) \/ A!EndMutation(s) \/
+             /\ (A!Account \/ \E s \in Sessions : A!Open(s) \/ A!Change(s) \/ A!ForkIdle(s) \/ A!EndMutation(s) \/
                                                    A!StepRun(s) \/ A!StepTerminal(s) \/ A!ReadStatus(s))
 Check == /\ healthy /\ (R!Check \/ R!Found) /\ UNCHANGED <<<<run,terminal,mutation,account,upgrade>>,<<link,selected,page,pending,sent,ack,applied,delivery>>>>
 Install == /\ IdleService /\ R!Install /\ (\E force \in BOOLEAN : A!Install(force)) /\ UNCHANGED <<link,selected,page,pending,sent,ack,applied,delivery>>

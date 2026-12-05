@@ -42,6 +42,7 @@ assert.equal(
   'ImageBuild model differs from the Dockerfile',
 );
 const baseline = {
+  TerminalCommands: 'Invariant EnterAtPromptOnly is violated',
   ImageBuild: 'Invariant NoCrossStageCleanupFailure is violated',
   AcpSession: 'Invariant ClosedSettles is violated',
   ViewRequests: 'Invariant BusyUntilAnswered is violated',
