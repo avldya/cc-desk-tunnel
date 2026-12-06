@@ -142,10 +142,10 @@ test("a terminal answers the CLI's OSC 7501 question for the client and reads wh
   await f.terminal.close();
 });
 
-test('a terminal that keeps running shows its current screen to a client that attaches, then the live output', async () => {
+test('a terminal that keeps running shows its current screen and title to a client that attaches, then the live output', async () => {
   let detached = 0;
   const f = fixture({ detached: () => detached++ });
-  f.data('\x1b[?1049h\x1b[>1u第一屏');
+  f.data('\x1b]0;✳ Claude Code\x07\x1b[?1049h\x1b[>1u第一屏');
   // A small write is gathered for a few milliseconds before it goes.
   assert.equal(f.output.length, 0);
   await delay(20);
@@ -153,7 +153,7 @@ test('a terminal that keeps running shows its current screen to a client that at
   f.data('\r\n看不到的时候');
   assert.deepEqual(
     f.output.map((frame) => frame.text),
-    ['\x1b[?1049h\x1b[>1u第一屏'],
+    ['\x1b]0;✳ Claude Code\x07\x1b[?1049h\x1b[>1u第一屏'],
   );
   f.output.length = 0;
   await f.terminal.attach(100, 30);
@@ -162,6 +162,8 @@ test('a terminal that keeps running shows its current screen to a client that at
   assert.ok(snapshot.text.startsWith('\x1b[?25h'));
   assert.ok(snapshot.text.includes('第一屏') && snapshot.text.includes('看不到的时候'));
   assert.ok(snapshot.text.includes('\x1b[>1u'));
+  // A window that showed it was reconnecting is named as the CLI named it.
+  assert.ok(snapshot.text.endsWith('\x1b]0;✳ Claude Code\x07'));
   f.data('之后');
   f.data('，再之后');
   await delay(20);
@@ -516,4 +518,72 @@ test('terminal messages remain separate and a newly waiting CLI does not receive
   assert.deepEqual(f.input, ['one', '\r', 'two', '\r', 'three']);
   await f.terminal.close();
   await assert.rejects(f.terminal.submit('late'), { code: 'terminal_inactive' });
+});
+
+// As CLI 2.1.321 draws them: its prompt between two rules, empty, with a dimmed hint, or with something typed; the
+// model picker, the history search and the shell's ! in its place; the transcript under a dimmed rule.
+test('a window sends to the CLI only while its prompt is there and empty', async () => {
+  const f = fixture({ detached() {} });
+  const rule = '─'.repeat(80);
+  const draw = async (...lines: string[]) => {
+    f.data(`\x1b[2J\x1b[H${lines.join('\r\n')}`);
+    return f.terminal.atPrompt();
+  };
+  const below = '  ⏵⏵ auto mode on (shift+tab to cycle)';
+  assert.equal(await draw('● 收到', '', rule, '❯ ', rule, '', below), true);
+  assert.equal(
+    await draw('● 收到', rule, '❯ \x1b[2mTry "fix lint errors"\x1b[22m', rule, below),
+    true,
+  );
+  assert.equal(await draw('● 收到', rule, '❯ 写了一半', rule, below), false);
+  assert.equal(await draw(rule, '❯ ', '  第二行', rule, below), false);
+  assert.equal(await draw(rule, '! ', rule, '  ! for shell mode'), false);
+  assert.equal(
+    await draw(
+      '   Select model',
+      '   ❯ 1. Default (recommended) ✔',
+      '   Enter to set as default · Esc to cancel',
+    ),
+    false,
+  );
+  assert.equal(
+    await draw(
+      rule,
+      '  Search prompts · everywhere',
+      '  ❯ 1m ago   /memory',
+      '  │ ⌕ Filter history… │',
+    ),
+    false,
+  );
+  assert.equal(
+    await draw(
+      '❯ 收到',
+      '',
+      `\x1b[2m${rule}\x1b[22m`,
+      '  Showing detailed transcript · ctrl+o to toggle',
+    ),
+    false,
+  );
+  await f.terminal.close();
+  // Without a screen model it is not known.
+  const plain = fixture();
+  assert.equal(await plain.terminal.atPrompt(), undefined);
+  await plain.terminal.close();
+});
+
+test('a queued submission checks the live screen when it reaches the front', async () => {
+  const f = fixture({ detached() {} });
+  const rule = '─'.repeat(80);
+  f.data(`\x1b[2J\x1b[H${rule}\r\n❯ \r\n${rule}`);
+  const first = f.terminal.submit('first');
+  const second = f.terminal.submit('second');
+  while (!f.input.length) await delay(1);
+  f.data('\x1b[2J\x1b[HChoose a model');
+  await Promise.all(
+    [first, second].map((send) => assert.rejects(send, { code: 'terminal_unready' })),
+  );
+  assert.deepEqual(f.input, ['first']);
+  const pending = f.terminal.atPrompt();
+  await f.terminal.close();
+  assert.equal(await pending, undefined);
 });

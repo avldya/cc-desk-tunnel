@@ -10,6 +10,7 @@ import type { SessionMcpPrompt } from './session-prompt.ts';
 import type { Execution } from './device-terms.ts';
 import type { SshConnection } from './tunnel.ts';
 import { readFileSync } from 'node:fs';
+import { expendable } from './memory.ts';
 import headless from '@xterm/headless';
 import serialize from '@xterm/addon-serialize';
 
@@ -163,6 +164,8 @@ export class NativeTerminal {
   private detached?: () => void;
   private screen?: InstanceType<typeof headless.Terminal>;
   private serializer?: InstanceType<typeof serialize.SerializeAddon>;
+  // The window title the CLI last set, which the screen's content does not hold.
+  private title?: string;
   // Output that arrived while the screen was being captured for an attach; it follows the capture.
   private pending?: string[];
   private cancelSnapshot?: () => void;
@@ -171,6 +174,7 @@ export class NativeTerminal {
   private status?: (activity: TerminalActivity) => void;
   private statusTail = '';
   private reported?: TerminalActivity;
+  private promptReads = new Set<() => void>();
   private submission: Promise<void> = Promise.resolve();
   constructor(
     file: string,
@@ -207,8 +211,10 @@ export class NativeTerminal {
       });
       this.serializer = new serialize.SerializeAddon();
       this.screen.loadAddon(this.serializer);
+      this.screen.onTitleChange((title) => (this.title = title));
     }
     this.process = spawn(file, args, { ...spawnOptions, name: 'xterm-256color' });
+    expendable(this.process.pid);
     this.process.onData((data) => {
       if (this.exited || this.closing) return;
       const text = this.status ? this.programStatus(data) : data;
@@ -233,6 +239,7 @@ export class NativeTerminal {
       }
       clearTimeout(this.killTimer);
       clearTimeout(this.ackTimer);
+      for (const finish of this.promptReads) finish();
       this.screen?.dispose();
       // What the end leads to may take a while, such as recording what the terminal added; closing waits for it.
       void Promise.resolve()
@@ -340,7 +347,9 @@ export class NativeTerminal {
       (core?.coreMouseService?.activeEncoding === 'SGR' ? '\x1b[?1006h' : '') +
       (this.kitty ? `\x1b[>${this.kitty}u` : '') +
       (this.otherKeys ? `\x1b[>4;${this.otherKeys}m` : '') +
-      (core?.coreService?.isCursorHidden ? '\x1b[?25l' : '');
+      (core?.coreService?.isCursorHidden ? '\x1b[?25l' : '') +
+      // A window that showed something else meanwhile, such as that it was reconnecting, is named again.
+      (this.title === undefined ? '' : `\x1b]0;${this.title}\x07`);
     this.pending = undefined;
     this.attached = true;
     this.send(snapshot + later.join(''));
@@ -360,15 +369,62 @@ export class NativeTerminal {
         if (this.reported === 'waiting')
           throw new DomainError('terminal_waiting', phrase('service:terminal.waiting'));
       };
+      // Check the screen after the preceding submission has finished. A queued send may now face a menu or a draft.
+      writable();
+      if (this.screen && (await this.atPrompt()) === false)
+        throw new DomainError('terminal_unready', phrase('service:terminal.unready'));
       writable();
       const clean = text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
       this.write(/[\n\t]/.test(clean) || clean.length > 200 ? `\x1b[200~${clean}\x1b[201~` : clean);
       await new Promise((resolve) => setTimeout(resolve, 150));
       writable();
+      // Our text can now occupy the prompt; Enter must still belong to the input field.
+      if (this.screen && (await this.atPrompt(false)) === false)
+        throw new DomainError('terminal_unready', phrase('service:terminal.unready'));
+      writable();
       this.write('\r');
     });
     this.submission = submit.catch(() => {});
     return submit;
+  }
+  // Whether the CLI shows its prompt, empty, so that what is entered goes to it, as CLI 2.1.321 draws it: the input
+  // between two rules across the screen, its first line begun with ❯ and nothing typed, a dimmed hint aside. A menu,
+  // a picker, a search, the transcript or the shell's ! take the prompt's place, and what is entered goes to them:
+  // the model picker sets the model on Enter. The CLI does not report these. Without a screen model it is not known.
+  async atPrompt(requireEmpty = true): Promise<boolean | undefined> {
+    const screen = this.screen;
+    if (!screen || this.exited || this.closing) return undefined;
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        this.promptReads.delete(finish);
+        resolve();
+      };
+      this.promptReads.add(finish);
+      screen.write('', finish);
+    });
+    if (this.exited || this.closing) return undefined;
+    const buffer = screen.buffer.active;
+    const cell = buffer.getNullCell();
+    const lines: string[] = [];
+    for (let y = buffer.viewportY; y < buffer.viewportY + screen.rows; y++) {
+      const line = buffer.getLine(y);
+      let text = '';
+      for (let x = 0; line && x < screen.cols; x++) {
+        const at = line.getCell(x, cell);
+        if (at && !at.isDim()) text += at.getChars() || ' ';
+      }
+      lines.push(text.trimEnd());
+    }
+    const rules = lines.flatMap((line, at) =>
+      line.length >= screen.cols / 2 && /^─+$/.test(line) ? [at] : [],
+    );
+    const [top, bottom] = rules.slice(-2);
+    if (top === undefined || bottom === undefined || bottom - top < 2) return false;
+    const [first = '', ...more] = lines.slice(top + 1, bottom);
+    return (
+      /^❯(\s|$)/.test(first) &&
+      (!requireEmpty || (!first.slice(1).trim() && more.every((line) => !line.trim())))
+    );
   }
   resize(cols: number, rows: number) {
     if (!this.exited && !this.closing && (this.cols !== cols || this.rows !== rows)) {

@@ -1301,7 +1301,10 @@ test(
   async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'ccdt-terminal-fork-'));
     const executable = join(directory, 'terminal-fixture');
-    writeFileSync(executable, '#!/bin/sh\nexec cat\n', { mode: 0o700 });
+    const rule = '─'.repeat(80);
+    writeFileSync(executable, `#!/bin/sh\nprintf '%s\\n' '${rule}' '❯ ' '${rule}'\nexec cat\n`, {
+      mode: 0o700,
+    });
     const config = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = join(directory, 'config');
     const server = createProxyServer({

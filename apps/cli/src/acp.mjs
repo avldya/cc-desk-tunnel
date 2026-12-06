@@ -573,24 +573,38 @@ export async function serveAcp(context, { input = process.stdin, output = proces
       const result = entry.prompts.then(async () => {
         if (!current()) return { stopReason: 'cancelled' };
         let made = await connected();
-        made = await kept(made, made.sessions.get(sessionId) ?? { id: sessionId });
+        // A terminal of ccdt the session is open in gets the prompt as if typed there; its turn is followed from what the
+        // terminal does next, as its CLI records the turn only as it ends.
+        const run = made.sessions.get(sessionId)?.activeRun;
+        const terminal = run?.surface === 'terminal' ? run : undefined;
+        if (!terminal) made = await kept(made, made.sessions.get(sessionId) ?? { id: sessionId });
         if (!current()) return { stopReason: 'cancelled' };
         entry.question = false;
         // The message's events may come before the answer to it: what is followed begins at it from the start. What was
         // learnt of the session's tools and approvals stays.
         const messageId = randomUUID();
-        entry.follow = Object.assign(new Follow(sessionId, messageId), {
+        entry.follow = Object.assign(new Follow(sessionId, terminal ? undefined : messageId), {
           tools: entry.follow.tools,
           approvals: entry.follow.approvals,
           seen: entry.follow.seen,
         });
-        await made.request({ type: 'message.send', sessionId, text: words, requestId: messageId });
+        await made.request(
+          terminal
+            ? {
+                type: 'terminal.send',
+                sessionId,
+                terminalId: terminal.id,
+                text: words,
+                requestId: messageId,
+              }
+            : { type: 'message.send', sessionId, text: words, requestId: messageId },
+        );
         if (sessions.get(sessionId) === entry && entry.cancelEpoch !== epoch) {
           const active = made.sessions.get(sessionId)?.activeRun;
           if (active && entry.follow.started && active.id === entry.follow.runId)
             await made.request({ type: 'run.cancel', sessionId, runId: active.id }).catch(() => {});
         }
-        return { stopReason: await turn(entry) };
+        return { stopReason: current() ? await turn(entry, current) : 'cancelled' };
       });
       entry.prompts = result.catch(() => {});
       const { signal } = entry.closed;
@@ -608,9 +622,9 @@ export async function serveAcp(context, { input = process.stdin, output = proces
   };
 
   // Until the turn ends, Claude waits on a question, or the connection is lost and made again.
-  async function turn(entry) {
+  async function turn(entry, current) {
     for (;;) {
-      if (sessions.get(entry.id) !== entry) return 'cancelled';
+      if (!current()) return 'cancelled';
       const made = service;
       const status = entry.follow.status;
       if (entry.question) return 'end_turn';
@@ -627,6 +641,8 @@ export async function serveAcp(context, { input = process.stdin, output = proces
           );
         if (terminalStatuses.has(status.status) || status.waiting === 'background')
           return 'end_turn';
+        // A terminal's turn is over, or it waits for a choice made in that terminal.
+        if (status.surface === 'terminal' && status.activity !== 'working') return 'end_turn';
       }
       await new Promise((resolve) => {
         const done = () => {
@@ -641,12 +657,12 @@ export async function serveAcp(context, { input = process.stdin, output = proces
       if (!service || service.ended) {
         // Made again, the run is caught up with from the newest page of its history.
         for (let wait = 1000; ; wait = Math.min(wait * 2, 15000)) {
-          if (sessions.get(entry.id) !== entry) return 'cancelled';
+          if (!current()) return 'cancelled';
           try {
             const again = await connected({ id: entry.id });
-            if (sessions.get(entry.id) !== entry) return 'cancelled';
+            if (!current()) return 'cancelled';
             await catchUp(again, entry.follow, (event) => {
-              if (sessions.get(entry.id) === entry) translate(entry, event.payload, true);
+              if (current()) translate(entry, event.payload, true);
             });
             break;
           } catch (error) {
@@ -669,7 +685,10 @@ export async function serveAcp(context, { input = process.stdin, output = proces
     }
     if (message.method === 'session/cancel') {
       const entry = sessions.get(message.params?.sessionId);
-      if (entry) entry.cancelEpoch++;
+      if (entry) {
+        entry.cancelEpoch++;
+        entry.wake?.();
+      }
       const run = entry && service?.sessions.get(entry.id)?.activeRun;
       if (run)
         await service

@@ -314,3 +314,20 @@ for language in zh en; do
   grep -qx "SCRIPT_LANG='$language'" "$PROXY_DEPLOY_CONFIG"
 done
 echo 'PASS: image choice, failures, release upgrade, backup and restore, language, installer, management command, setup questions.'
+
+# The POSIX CLI installer can copy successfully and then fail to activate it.
+(
+  export HOME="$TEMP/cli-home" XDG_DATA_HOME="$TEMP/cli-data"
+  mkdir -p "$HOME" "$XDG_DATA_HOME/ccdt" "$TEMP/cli-package" "$TEMP/fail-activate"
+  echo original > "$XDG_DATA_HOME/ccdt/version"
+  echo candidate > "$TEMP/cli-package/version"
+  cp "$ROOT/apps/cli/install/install.sh" "$TEMP/cli-package/install.sh"
+  cat > "$TEMP/fail-activate/mv" <<'MOCK'
+#!/bin/sh
+case "$1" in *.new-*) exit 1 ;; esac
+exec /bin/mv "$@"
+MOCK
+  chmod +x "$TEMP/fail-activate/mv"
+  if PATH="$TEMP/fail-activate:$PATH" sh "$TEMP/cli-package/install.sh"; then exit 1; fi
+  test "$(cat "$XDG_DATA_HOME/ccdt/version")" = original
+)

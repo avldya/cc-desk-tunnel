@@ -418,6 +418,7 @@
         ],
         "list1": [
           "The client on this computer sends it when it is due, so the client must be open and connected. Closing the window only sends it to the tray, which is fine.",
+          "A session open in a terminal (ccdt) gets the message typed in once the terminal is idle and its input empty, with the terminal’s current model.",
           "A run that still can’t be sent 10 minutes late is skipped, and you are told.",
           "Use Auto approval, or it stops at an approval and waits for someone; to have it go all the way, see [Letting tasks finish on their own](#unattended)."
         ]
@@ -734,7 +735,7 @@
         ],
         "note1": {
           "title": "While a session is open in a terminal",
-          "text": "The client shows which computer the terminal is open on and what it’s doing. A message written here goes to that terminal, as if typed there; while the terminal waits for a choice, make it there. Choose “Continue here” to close that terminal and carry on here; the ccdt there stands by, keeping its computer online, and Enter takes the session back."
+          "text": "The client shows which computer the terminal is open on and what it’s doing. A message written here goes to that terminal, as if typed there; while the terminal waits for a choice, has a menu open, or has something typed, it isn’t sent: see to it there. Choose “Continue here” to close that terminal and carry on here; the ccdt there stands by, keeping its computer online, and Enter takes the session back."
         },
         "commands": "Common commands",
         "table1": {
@@ -969,7 +970,7 @@
           "**Context at least**: a small session isn’t dear even read at full price, and isn’t worth compacting.",
           "**Compaction is a real request**: it counts against the quota, and the summary loses detail. If you’re only away a short while, you don’t need it.",
           "**When it is off**, the session reminds you as the cache is about to expire, and you decide whether to compact. For a long session whose cache has already expired, switch to a cheaper model before compacting, or just start a new one.",
-          "Sessions in `ccdt` are compacted by Claude Code itself: with the switch and context size set here, at a fixed time of about 54 minutes."
+          "Sessions in `ccdt` are first compacted by Claude Code itself: with the switch and context size set here, at a fixed time of about 54 minutes; what it leaves the service compacts at about 56 minutes by entering /compact in the terminal, not while it is answering, has a menu open, or has something typed."
         ],
         "window": "Compaction when the context is nearly full",
         "p5": "This is something else: when a session grows close to the model’s context limit, Claude Code compacts it on its own and carries on. “Auto-compact context” in [CLI settings](settings:claude) controls it; it is on by default.",
@@ -1241,6 +1242,7 @@
             ["`ApprovalRequested`", "Waiting for approval, including of a plan"],
             ["`QuestionAsked`", "Claude asks a question and waits for your answer"],
             ["`TerminalWaiting`", "A `ccdt` terminal waits for you to confirm"],
+            ["`TerminalTurnEnded`", "Claude in a `ccdt` terminal has replied"],
             ["`WaitResolved`", "One of the waits above was answered, or the run ended"],
             ["`BackgroundOnly`", "The turn is answered; only background tasks are left"],
             ["`RunError`", "A run hit an error"],
@@ -1330,6 +1332,8 @@
           "**From ccdt too**: `ccdt mute <session>` and `ccdt unmute <session>`, for dispatched sessions that shouldn’t disturb anyone."
         ],
         "quiet-devices": "Silence a computer here",
+        "terminal": "With ccdt",
+        "p2": "When Claude in a terminal has replied, or the terminal waits for you to confirm, you’re notified and plugins push it too, unless the ccdt window is in front. Commands left running in the background don’t hold it back: you’re told once Claude has replied, and again when it replies after a command finishes.",
         "list3": [
           "**Quiet one computer on this client**: right-click its name under “Other computers” in the sidebar, toggle it from its session menu, or switch it off in [Settings → Notifications](settings:notifications). No alert pops up here and the unread count doesn’t rise, while entries stay in the notification list.",
           "**Unlike session mute**: this preference stays on the current client (shared across this desktop’s windows, separate per browser) and affects only here; other clients and server-side phone push plugins are unaffected. Click the crossed-out bell beside the computer’s name to resume."
@@ -1337,7 +1341,8 @@
       },
       "news": {
         "mute": "Mute a session; push approvals and finished work to your phone",
-        "quiet-devices": "Stop one computer’s sessions from alerting or counting as unread here"
+        "quiet-devices": "Stop one computer’s sessions from alerting or counting as unread here",
+        "terminal": "Notifications and pushes with ccdt too"
       }
     },
     "upgrade": {
