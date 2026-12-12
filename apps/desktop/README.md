@@ -22,6 +22,8 @@ macOS 与 Linux 上是同一个客户端，实验性支持：本机的 SSH 服�
 
 “设置 → 常规 → 对话记录”显示大致占用并可清理，会话菜单里“重新同步”只清这一个会话；清理即从服务端重新读取。实现在 `src/historyCache.ts`，`client.ts` 只在取页、存页和删除处调用它。
 
+同一客户端自动重连时可沿用内存里的目录。新登录清空旧目录，目录变化或协商不成功就完整读取。SSH 建立期间收到的会话和项目变化会合入待转交的完整目录。历史缓存仍按服务端的 `historyId` 分隔。
+
 ## 浏览器访问
 
 在桌面「设置 → 浏览器访问」中启用。Web 首次默认关闭，选择保存在服务端，重启后保持；不另开端口或容器。浏览器使用服务凭据和可选验证器动态码登录，与桌面复用同一套 React 页面和 `ProxyClient`，直接连接服务端，不经过桌面中继。
@@ -70,7 +72,8 @@ Electron 选择“远程代理”，输入可信 WSS 地址、代理 token；自
 | 文件 | 职责 |
 | --- | --- |
 | `src/client.ts` | 唯一的 WebSocket 连接与状态仓库：会话目录、事件缓存、历史分页、请求 / 响应配对。组件经 `useSyncExternalStore` 读取 |
-| `src/transcript.ts` | 把会话事件流折叠成界面条目（消息、推理、工具、提示） |
+| `src/historyEvents.ts`、`src/sessionDetails.ts` | 按序合并历史和实时输出，提取当前会话状态。重叠、重复和乱序批次重新按序号去重 |
+| `src/transcript.ts`、`src/transcriptView.ts` | 把会话事件折叠成消息、推理、工具和提示。同一末尾片段更新时复用已完成轮次，历史、目标或语言改变时重新计算 |
 | `src/ConversationFind.tsx`、`conversationSearch.ts`、`messageTime.ts`、`copy.tsx` | 对话内查找、消息日期与复制 |
 | `src/App.tsx` | 编排：连接与登录、当前会话、所有请求和禁用条件；不含具体界面 |
 | `src/Launcher.tsx`、`LoginPage.tsx` | 登录窗口：选服务、连接、报错与版本升级、本机设置，连上后让位给该服务的窗口 |

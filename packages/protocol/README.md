@@ -6,6 +6,7 @@
 
 - `account.login` 的 `method` 可选 `browser`（省略时默认）或 `setup-token`，分别启动官方普通登录或令牌生成；两者共用 `account.code/cancel`，`account.state.login.method` 标出进行中的方式。`account.token` 直接保存已有的非空单行 token。生成与粘贴均写官方用户设置；`account.logout` 清除两种登录，状态不回传令牌。生成后另以 `account.token.created` 只向发起连接发送一次 `{token,saved,error?}`，不缓存或广播；保存失败也提供该结果及具体错误。账号变更沿用运行 / 终端互斥，只允许桌面连接；浏览器工作台无此权限。
 - WebSocket `/ws` 建立后，首帧必须是 `auth`：协议版本、代理服务 token、设备名称。5 秒内不认证则关闭；token 不进入会话事件。服务回传 `ready`、连接 ID 和会话目录。
+- `ready.directoryId` 是一个随机目录版本号，不具备认证权限。客户端仅在自动重连时，通过 WebSocket 子协议 `ccdt-directory.<UUID>` 提交上次完整目录的版本。认证、协议版本与浏览器会话检查不变。服务端命中后回传同一版本、`directoryUnchanged: true` 和两个空数组，客户端保留已有会话和项目。只有这个标记允许复用，普通空数组仍表示空目录。首次登录、旧端、服务重启或数据库变动都会收到完整目录。协商被代理剥离时下次不带版本号。历史事件仍走原有游标和校验流程。
 - `requestId`、会话/运行/消息/审批 ID 为 UUID；工具 ID 保留原生 opaque ID。请求收到 `response` 只表示接纳/拒绝，不表示运行完成。
 - 请求包括 `session.create/delete/rename/move/subscribe/history/configure/compact/status`、`message.send`、`run.cancel`、`approval.reply/hold`；`instructions.get/update` 读写云端 CLI 的用户级 `CLAUDE.md`，以 `instructions.state` 回复，更新带上读取时的版本，文件已变则拒绝。`message.send.scenario` 是模拟器专用场景选择，原生适配不据此构造虚假能力。
 - 原生运行的所属连接可继续 `message.send`，同一 run / 原生进程接入 streaming input，不要求停止。`message.delivery` 按 messageId 更新提交 / 等待处理 / 原生回执 / 未送达 / 未确认；response 不等于原生采纳。消息合并和处理时机交给 CLI，未知状态不自动重放；每运行传输等待上限 32 条。
