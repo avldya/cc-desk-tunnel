@@ -22,6 +22,55 @@ function result(ids: string[], queued = 0) {
   } as SDKResultMessage;
 }
 
+test('a rolled back submission never wakes the SDK or leaves a pending receipt', async () => {
+  const { input, events } = fixture();
+  const stream = input.stream();
+  const waiting = stream.next();
+  const failed = randomUUID();
+  assert.throws(
+    () =>
+      input.submit(failed, 'rollback', () => {
+        throw new Error('commit failed');
+      }),
+    /commit failed/,
+  );
+  const id = randomUUID();
+  input.submit(id, 'sent', (submitted) => {
+    events.push(submitted);
+    return 'notice: ';
+  });
+  const delivered = (await waiting).value;
+  assert.equal(delivered?.uuid, id);
+  assert.equal(delivered?.message.content, 'notice: sent');
+  input.close();
+  assert.deepEqual(
+    events,
+    ['submitted', 'queued', 'unconfirmed'].map((status) => ({
+      type: 'message.delivery',
+      messageId: id,
+      status,
+    })),
+  );
+  await stream.next();
+});
+
+test('failure to record the SDK handoff never yields a message or implies it was sent', async () => {
+  const events: EventPayload[] = [];
+  const input = new NativeInput(randomUUID(), (event) => {
+    if (event.type === 'message.delivery' && event.status === 'queued')
+      throw new Error('queue failed');
+    events.push(event);
+  });
+  const id = randomUUID();
+  input.submit(id, 'unsent');
+  await assert.rejects(input.stream().next(), /queue failed/);
+  input.close();
+  assert.deepEqual(events, [
+    { type: 'message.delivery', messageId: id, status: 'submitted' },
+    { type: 'message.delivery', messageId: id, status: 'not_sent' },
+  ]);
+});
+
 test('streaming additions use the same native session and human message UUIDs', async () => {
   const { input, sessionId, events } = fixture();
   const stream = input.stream();

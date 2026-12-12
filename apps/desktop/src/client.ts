@@ -1,11 +1,13 @@
 import {
   continues,
+  directoryProtocol,
   isFragment,
   PROTOCOL_VERSION,
   serverMessageSchema,
 } from '@cc-desk-tunnel/protocol';
 import type { EventPayload, HistoryPage, SessionNotice } from '@cc-desk-tunnel/protocol';
 import { HistoryCache } from './historyCache.ts';
+import { mergeEvents, shownEvents } from './historyEvents.ts';
 import { say, t } from './i18n.ts';
 import type { Range } from './historyCache.ts';
 import type {
@@ -229,6 +231,8 @@ export class ProxyClient {
     browser?: () => void;
     validate?: () => Promise<boolean>;
     reconnect: boolean;
+    // Never persisted or carried over to a different sign-in.
+    directoryId?: string;
     // Remote mode: opens the bridge in the main process and resolves to its address. A bridge serves one
     // connection, so every attempt asks for a new one.
     bridge?: () => Promise<string>;
@@ -334,6 +338,7 @@ export class ProxyClient {
       mismatch: false,
       preparing: null,
       sessions: [],
+      projects: [],
       events: {},
       live: {},
       history: {},
@@ -378,6 +383,7 @@ export class ProxyClient {
       plugins: [],
       error: null,
       sessions: [],
+      projects: [],
       events: {},
       live: {},
       history: {},
@@ -446,7 +452,11 @@ export class ProxyClient {
     );
   }
   private attach(credentials: NonNullable<ProxyClient['credentials']>) {
-    const socket = new WebSocket(credentials.url);
+    // A failed negotiation (including a proxy that strips subprotocols) retries
+    // without the offer. The ordinary auth frame also works with older services.
+    const held = credentials.directoryId;
+    credentials.directoryId = undefined;
+    const socket = new WebSocket(credentials.url, held ? directoryProtocol(held) : undefined);
     this.socket = socket;
     const timeout = setTimeout(() => socket.close(), 50000);
     socket.onopen = () => {
@@ -527,6 +537,21 @@ export class ProxyClient {
         }
       }
       if (message.type === 'ready') {
+        if (
+          message.directoryUnchanged &&
+          (!held ||
+            held !== message.directoryId ||
+            this.disk.historyId !== message.historyId ||
+            this.state.serverDeviceId !== message.serverDeviceId ||
+            message.sessions.length ||
+            message.projects.length)
+        ) {
+          socket.close();
+          return;
+        }
+        const sessions = message.directoryUnchanged ? this.state.sessions : message.sessions;
+        const projects = message.directoryUnchanged ? this.state.projects : message.projects;
+        credentials.directoryId = message.historyId ? message.directoryId : undefined;
         if (message.adapter === 'claude-code' && !credentials.bridge && !credentials.browser)
           credentials.reconnect = false;
         this.established = true;
@@ -538,17 +563,18 @@ export class ProxyClient {
           this.update({ history: {}, events: {}, live: {} });
         }
         this.disk.historyId = message.historyId ?? null;
-        const selectedId = message.sessions.some((session) => session.id === this.state.selectedId)
-          ? this.state.selectedId
-          : null;
+        const selectedId =
+          this.state.selectedId && sessions.some((session) => session.id === this.state.selectedId)
+            ? this.state.selectedId
+            : null;
         this.update({
           status: 'connected',
           connectionId: message.connectionId,
           browser: message.browser ?? null,
           serverDeviceId: message.serverDeviceId,
           files: message.files ?? null,
-          sessions: message.sessions,
-          projects: message.projects,
+          sessions,
+          projects,
           selectedId,
           error: null,
           adapter: message.adapter,
@@ -558,9 +584,9 @@ export class ProxyClient {
           model: message.model ?? null,
           quota: message.quota ?? null,
         });
-        if (message.historyId) {
+        if (message.historyId && !message.directoryUnchanged) {
           this.disk.use(message.historyId);
-          this.disk.retain(message.sessions.map((session) => session.id));
+          this.disk.retain(sessions.map((session) => session.id));
         }
         if (selectedId) this.present(selectedId);
       } else if (message.type === 'response') {
@@ -839,11 +865,22 @@ export class ProxyClient {
     this.pending.clear();
   }
   private upsert(session: Session) {
-    this.update({
-      sessions: [...this.state.sessions.filter((item) => item.id !== session.id), session].sort(
-        (a, b) => b.updatedAt.localeCompare(a.updatedAt),
-      ),
-    });
+    const current = this.state.sessions;
+    const previous = current.findIndex((item) => item.id === session.id);
+    // A subscription snapshot often repeats the exact session we just received.
+    if (previous >= 0 && JSON.stringify(current[previous]) === JSON.stringify(session)) return;
+    const sessions = current.slice();
+    if (previous >= 0) sessions.splice(previous, 1);
+    // Insert after equal timestamps, as a stable sort of the appended item would.
+    let first = 0;
+    let end = sessions.length;
+    while (first < end) {
+      const mid = Math.floor((first + end) / 2);
+      if (sessions[mid]!.updatedAt.localeCompare(session.updatedAt) >= 0) first = mid + 1;
+      else end = mid;
+    }
+    sessions.splice(first, 0, session);
+    this.update({ sessions });
   }
   private flushStream() {
     clearTimeout(this.streamTimer);
@@ -908,11 +945,7 @@ export class ProxyClient {
     history?: HistoryState,
     replace = false,
   ) {
-    const bySequence = new Map(
-      (replace ? [] : (this.state.events[sessionId] ?? [])).map((event) => [event.sequence, event]),
-    );
-    for (const event of events) bySequence.set(event.sequence, event);
-    const combined = [...bySequence.values()].sort((a, b) => a.sequence - b.sequence);
+    const combined = mergeEvents(replace ? [] : (this.state.events[sessionId] ?? []), events);
     const previous = history ??
       this.state.history[sessionId] ?? {
         firstSequence: combined[0]?.sequence ?? 0,
@@ -938,11 +971,7 @@ export class ProxyClient {
   // A session's events as they are shown: what is recorded, then the output still arriving, where the event
   // that records it will be.
   shown(sessionId: string): SessionEvent[] {
-    const recorded = this.state.events[sessionId] ?? [];
-    const unfinished = this.state.live[sessionId];
-    return unfinished
-      ? [...recorded, { ...unfinished, sequence: (recorded.at(-1)?.sequence ?? 0) + 1 }]
-      : recorded;
+    return shownEvents(this.state.events[sessionId] ?? [], this.state.live[sessionId]);
   }
   private load(sessionId: string) {
     const previous = this.state.history[sessionId];
@@ -1174,16 +1203,19 @@ export class ProxyClient {
           this.socket?.send(JSON.stringify({ type: 'session.history.cancel', requestId }));
         reject(new Error(history ? t('connection:historyStalled') : t('connection:timeout')));
       };
+      // A closing terminal may still be draining a 30-second ACK window.
       const wait =
-        history ||
-        command.type === 'session.status' ||
-        command.type.startsWith('account.') ||
-        command.type.startsWith('service.')
-          ? 30000
-          : // A trial waits for the plugin's commands, which it lets run for a minute.
-            command.type === 'plugin.try'
-            ? 70000
-            : 10000;
+        command.type === 'terminal.close'
+          ? 45000
+          : history ||
+              command.type === 'session.status' ||
+              command.type.startsWith('account.') ||
+              command.type.startsWith('service.')
+            ? 30000
+            : // A trial waits for the plugin's commands, which it lets run for a minute.
+              command.type === 'plugin.try'
+              ? 70000
+              : 10000;
       const request = {
         resolve,
         reject,

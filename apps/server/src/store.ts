@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementResultingChanges, type StatementSync } from 'node:sqlite';
 import {
   continues,
   isFragment,
@@ -32,6 +32,9 @@ import type {
 } from '@cc-desk-tunnel/protocol';
 
 type StoredSession = SessionSnapshot & { createRequestId: string };
+type StoreStamp = { local: number; external: number };
+const sameStamp = (a: StoreStamp | undefined, b: StoreStamp) =>
+  a?.local === b.local && a.external === b.external;
 export const createInput = (
   deviceId: string,
   path: string,
@@ -91,9 +94,23 @@ is not in it. Once all is well this directory can be deleted.
 // Reading a session's native state when it is opened is not use of it: these do not move it up the list.
 const stateReadings = new Set<EventPayload['type']>(['native.capabilities', 'native.metrics']);
 
+const readingQuery = {
+  capabilities: `SELECT session_id, sequence, data FROM events
+    WHERE json_extract(data, '$.payload.type') = 'native.capabilities' ORDER BY rowid DESC LIMIT 1`,
+  metrics: `SELECT session_id, sequence, data FROM events WHERE session_id = ?
+    AND json_extract(data, '$.payload.type') = 'native.metrics' ORDER BY sequence DESC LIMIT 1`,
+  cachedTurn: `SELECT session_id, sequence, data FROM events WHERE session_id = ?
+    AND json_extract(data, '$.payload.type') IN ('native.metrics', 'native.compact')
+    AND (json_extract(data, '$.payload.type') = 'native.compact' OR json_extract(data, '$.payload.cacheTtl') IS NOT NULL)
+    ORDER BY sequence DESC LIMIT 1`,
+};
+type Reading = keyof typeof readingQuery;
+
 export class SessionStore {
   directory: string;
   database: DatabaseSync;
+  private stampQuery?: StatementSync;
+  private externalVersion?: number;
   // Sessions as last read or written: an event is recorded without reading its session back.
   private known = new Map<string, { record: string; createRequestId: string }>();
 
@@ -394,12 +411,13 @@ export class SessionStore {
   // that is already keeps its place in the list, and its name unless another is given.
   register(device: Device, path: string, name?: string, createdAt = new Date().toISOString()) {
     this.rootFor(device, path);
-    this.database
+    const result = this.database
       .prepare(
         `INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, path_key) DO UPDATE SET name = COALESCE(excluded.name, projects.name)`,
       )
       .run(device.id, pathKey(path), path, JSON.stringify(device), name ?? null, createdAt);
+    this.preserveReadings(result);
   }
   // The folder and its sessions stay where they are, and so does the directory Claude Code worked in for it: made a
   // project again, it has its memory back.
@@ -424,7 +442,44 @@ export class SessionStore {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
+  // Keep only the last two answers used on reconnect, one per query. A rolled-back
+  // write also advances total_changes(); data_version covers other connections.
+  private lastPresence?: { stamp: StoreStamp; deviceId: string; found: boolean };
+  private lastName?: { stamp: StoreStamp; device: string };
+  private stamp() {
+    if (this.database.isTransaction) return;
+    this.stampQuery ??= this.database.prepare(
+      'SELECT total_changes() AS local, data_version AS external FROM pragma_data_version',
+    );
+    const stamp = this.stampQuery.get() as StoreStamp;
+    if (this.externalVersion !== stamp.external) {
+      // An external rename must survive a subsequent subscription or metadata write.
+      this.known.clear();
+      this.externalVersion = stamp.external;
+    }
+    return stamp;
+  }
+  private revision?: { stamp: StoreStamp; id: string };
+  directoryId() {
+    const stamp = this.stamp();
+    if (!stamp) return;
+    if (!this.revision || !sameStamp(stamp, this.revision.stamp))
+      this.revision = { stamp, id: randomUUID() };
+    return this.revision.id;
+  }
+  hasDevice(deviceId: string): boolean {
+    const stamp = this.stamp();
+    if (this.lastPresence?.deviceId === deviceId && sameStamp(stamp, this.lastPresence.stamp))
+      return this.lastPresence.found;
+    const found = !!this.database
+      .prepare("SELECT 1 FROM sessions WHERE json_extract(metadata, '$.device.id') = ? LIMIT 1")
+      .get(deviceId);
+    if (stamp) this.lastPresence = { stamp, deviceId, found };
+    return found;
+  }
+
   private entry(sessionId: string) {
+    this.stamp();
     let entry = this.known.get(sessionId);
     if (!entry) {
       const row = this.database
@@ -435,7 +490,8 @@ export class SessionStore {
         record: JSON.stringify(sessionSchema.parse(JSON.parse(String(row.metadata)))),
         createRequestId: String(row.create_request_id),
       };
-      this.known.set(sessionId, entry);
+      // A caller can still roll back a rename read through an outer savepoint.
+      if (!this.database.isTransaction) this.known.set(sessionId, entry);
     }
     return entry;
   }
@@ -499,36 +555,62 @@ export class SessionStore {
       )
       .get(sessionId);
   }
-  // What Claude Code last said the account offers, in whichever session it said it: the newest such event, found
-  // from the end.
+  // Keep at most one location (or a confirmed miss) per query, never a copy of
+  // the payload. Credit only direct writes known to leave a result unchanged.
+  // Trigger side effects, external writes, forks and deletions still invalidate it.
+  private readings = new Map<
+    Reading,
+    {
+      stamp: StoreStamp;
+      sessionId?: string;
+      position: { sessionId: string; sequence: number } | null;
+    }
+  >();
+  private preserveReadings(result: StatementResultingChanges, payload?: EventPayload) {
+    if (!this.readings.size) return;
+    if (payload?.type === 'native.capabilities') this.readings.delete('capabilities');
+    if (payload?.type === 'native.metrics') this.readings.delete('metrics');
+    if (
+      payload?.type === 'native.compact' ||
+      (payload?.type === 'native.metrics' && payload.cacheTtl)
+    )
+      this.readings.delete('cachedTurn');
+    for (const held of this.readings.values()) held.stamp.local += Number(result.changes);
+  }
+  private reading(kind: Reading, sessionId?: string) {
+    const stamp = this.stamp();
+    const held = this.readings.get(kind);
+    const hit =
+      held && held.sessionId === sessionId && sameStamp(stamp, held.stamp) ? held : undefined;
+    if (hit?.position === null) return;
+    const row = hit
+      ? this.database
+          .prepare('SELECT data FROM events WHERE session_id = ? AND sequence = ?')
+          .get(hit.position.sessionId, hit.position.sequence)
+      : this.database
+          .prepare(readingQuery[kind])
+          .get(...(sessionId === undefined ? [] : [sessionId]));
+    if (!hit && stamp)
+      this.readings.set(kind, {
+        stamp,
+        sessionId,
+        position: row
+          ? { sessionId: String(row.session_id), sequence: Number(row.sequence) }
+          : null,
+      });
+    return row ? (JSON.parse(String(row.data)) as SessionEvent) : undefined;
+  }
   latestCapabilities() {
-    const row = this.database
-      .prepare(
-        "SELECT data FROM events WHERE json_extract(data, '$.payload.type') = 'native.capabilities' ORDER BY rowid DESC LIMIT 1",
-      )
-      .get();
-    const payload = row ? (JSON.parse(String(row.data)) as SessionEvent).payload : undefined;
+    const payload = this.reading('capabilities')?.payload;
     return payload?.type === 'native.capabilities' ? payload : null;
   }
-  // The session's last reading of its native state.
   lastMetrics(sessionId: string) {
-    const row = this.database
-      .prepare(
-        "SELECT data FROM events WHERE session_id = ? AND json_extract(data, '$.payload.type') = 'native.metrics' ORDER BY sequence DESC LIMIT 1",
-      )
-      .get(sessionId);
-    const payload = row ? (JSON.parse(String(row.data)) as SessionEvent).payload : undefined;
+    const payload = this.reading('metrics', sessionId)?.payload;
     return payload?.type === 'native.metrics' ? payload : null;
   }
-  // The figures of the last turn that wrote a prompt cache, and when it ended; none once the session was compacted
-  // after it, as a terminal's CLI does by itself while it is idle.
+  // A compaction ends the usefulness of the preceding cache reading.
   lastCachedTurn(sessionId: string) {
-    const row = this.database
-      .prepare(
-        "SELECT data FROM events WHERE session_id = ? AND json_extract(data, '$.payload.type') IN ('native.metrics', 'native.compact') AND (json_extract(data, '$.payload.type') = 'native.compact' OR json_extract(data, '$.payload.cacheTtl') IS NOT NULL) ORDER BY sequence DESC LIMIT 1",
-      )
-      .get(sessionId);
-    const event = row ? (JSON.parse(String(row.data)) as SessionEvent) : undefined;
+    const event = this.reading('cachedTurn', sessionId);
     return event?.payload.type === 'native.metrics'
       ? { metrics: event.payload, endedAt: Date.parse(event.createdAt) }
       : null;
@@ -540,6 +622,22 @@ export class SessionStore {
       )
       .get(sessionId, messageId);
     return row ? (JSON.parse(String(row.data)) as SessionEvent) : undefined;
+  }
+  // A first send was followed by a running status and then its delivery. An additional send
+  // went straight to delivery. Only a retry needs to check for an interrupted older write.
+  afterMessage(event: SessionEvent): EventPayload[] {
+    if (event.payload.type !== 'message.user') return [];
+    // Restart closes any older pending sends first. Their outcomes say nothing about this one.
+    return this.database
+      .prepare(
+        `SELECT data FROM events WHERE session_id = ? AND run_id = ? AND sequence > ?
+         AND NOT (json_extract(data, '$.payload.type') = 'message.delivery'
+           AND json_extract(data, '$.payload.status') IN ('not_sent', 'unconfirmed')
+           AND json_extract(data, '$.payload.messageId') <> ?)
+         ORDER BY sequence LIMIT 2`,
+      )
+      .all(event.sessionId, event.runId, event.sequence, event.payload.messageId)
+      .map((row) => (JSON.parse(String(row.data)) as SessionEvent).payload);
   }
 
   // The session's folder becomes a project of its computer unless the session is a plain one.
@@ -579,9 +677,10 @@ export class SessionStore {
         activeRun: null,
       };
       if (!plain) this.register(device, projectPath);
-      this.database
+      const result = this.database
         .prepare('INSERT INTO sessions VALUES (?, ?, ?)')
         .run(session.id, JSON.stringify(session), requestId);
+      this.preserveReadings(result);
       this.rememberCreation(session.id, input);
       this.database.exec('RELEASE create_session');
       return session;
@@ -611,9 +710,10 @@ export class SessionStore {
     const projectPath = join(this.directory, 'native', root);
     this.database.exec('BEGIN');
     try {
-      this.database
+      const result = this.database
         .prepare('INSERT INTO native_roots VALUES (?, ?, ?)')
         .run(device.id, pathKey(projectPath), root);
+      this.preserveReadings(result);
       const session = this.create(requestId, title, projectPath, device, true, autoTitle, input);
       this.database.exec('COMMIT');
       return session;
@@ -624,7 +724,10 @@ export class SessionStore {
   }
 
   private rememberCreation(sessionId: string, input: string) {
-    this.database.prepare('INSERT INTO creation_inputs VALUES (?, ?)').run(sessionId, input);
+    const result = this.database
+      .prepare('INSERT INTO creation_inputs VALUES (?, ?)')
+      .run(sessionId, input);
+    this.preserveReadings(result);
   }
   existingCreate(
     requestId: string,
@@ -739,6 +842,49 @@ export class SessionStore {
     return { session, events: this.events(sessionId, afterSequence) };
   }
 
+  private fitsHistoryPage(sessionId: string, after: number, last: number) {
+    // Merged histories have holes. A wide gap may still fit, so probe the sequence
+    // index for the first excess event before reading any event sizes.
+    if (
+      last - after > pageEvents &&
+      this.database
+        .prepare('SELECT 1 FROM events WHERE session_id = ? AND sequence > ? LIMIT 1 OFFSET ?')
+        .get(sessionId, after, pageEvents)
+    )
+      return false;
+    const size = this.database
+      .prepare(
+        'SELECT COUNT(*) AS count, COALESCE(SUM(octet_length(data)), 0) AS bytes FROM events WHERE session_id = ? AND sequence > ?',
+      )
+      .get(sessionId, after)!;
+    return Number(size.count) <= pageEvents && Number(size.bytes) <= pageBytes;
+  }
+
+  private historyRuns(sessionId: string, lower: number, upper: number) {
+    // Grouping is cheaper on short ranges, where every event may be needed.
+    if (upper - lower - 1 <= pageEvents)
+      return this.database
+        .prepare(
+          `SELECT run_id, MIN(sequence) AS first FROM events
+           WHERE session_id = ? AND sequence > ? AND sequence < ?
+           GROUP BY run_id ORDER BY first DESC`,
+        )
+        .all(sessionId, lower, upper);
+    // Walk backwards, yielding only the first event of each run in this range.
+    // The events_run index checks for predecessors even when runs interleave.
+    return this.database
+      .prepare(
+        `SELECT e.run_id, e.sequence AS first FROM events e
+         WHERE e.session_id = ? AND e.sequence > ? AND e.sequence < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM events p WHERE p.session_id = e.session_id AND p.run_id = e.run_id
+               AND p.sequence > ? AND p.sequence < e.sequence
+           )
+         ORDER BY e.sequence DESC`,
+      )
+      .iterate(sessionId, lower, upper, lower);
+  }
+
   history(
     sessionId: string,
     requestId: string,
@@ -751,35 +897,20 @@ export class SessionStore {
     const last = this.lastSequence(sessionId);
     if (afterSequence > last || (beforeSequence !== undefined && beforeSequence > last + 1))
       throw new DomainError('invalid_cursor', phrase('service:history.cursor'));
-    if (afterSequence > 0) {
-      const size = this.database
-        .prepare(
-          'SELECT COUNT(*) AS count, COALESCE(SUM(octet_length(data)), 0) AS bytes FROM events WHERE session_id = ? AND sequence > ?',
-        )
-        .get(sessionId, afterSequence)!;
-      if (Number(size.count) <= pageEvents && Number(size.bytes) <= pageBytes) {
-        const events = this.events(sessionId, afterSequence);
-        return {
-          session,
-          requestId,
-          mode: 'append',
-          events,
-          firstSequence: events[0]?.sequence ?? 0,
-          lastSequence: last,
-          hasEarlier: false,
-        };
-      }
+    if (afterSequence > 0 && this.fitsHistoryPage(sessionId, afterSequence, last)) {
+      const events = this.events(sessionId, afterSequence);
+      return {
+        session,
+        requestId,
+        mode: 'append',
+        events,
+        firstSequence: events[0]?.sequence ?? 0,
+        lastSequence: last,
+        hasEarlier: false,
+      };
     }
     // Keep a complete run together: a single unusually large run may exceed the soft page budget.
-    const groups = this.database
-      .prepare(
-        `
-      SELECT run_id, MIN(sequence) AS first
-      FROM events WHERE session_id = ? AND sequence > ? AND sequence < ? GROUP BY run_id ORDER BY first DESC LIMIT 1000
-    `,
-      )
-      .all(sessionId, lower, beforeSequence ?? last + 1);
-    // Find recent runs through the covering index; only read sizes until this page is full.
+    const upper = beforeSequence ?? last + 1;
     const sizeOf = this.database.prepare(
       `SELECT COUNT(*) AS count, SUM(octet_length(data)) AS bytes
        FROM events WHERE session_id = ? AND run_id = ? AND sequence > ? AND sequence < ?`,
@@ -787,8 +918,13 @@ export class SessionStore {
     let first = 0,
       count = 0,
       bytes = 0;
-    for (const group of groups) {
-      const size = sizeOf.get(sessionId, group.run_id, lower, beforeSequence ?? last + 1)!;
+    for (const group of this.historyRuns(sessionId, lower, upper)) {
+      // The sole run is included regardless of size. Avoid scanning it a second time.
+      if (!first && group.first === lower + 1) {
+        first = Number(group.first);
+        break;
+      }
+      const size = sizeOf.get(sessionId, group.run_id, lower, upper)!;
       if (
         first &&
         (count + Number(size.count) > pageEvents || bytes + Number(size.bytes) > pageBytes)
@@ -797,6 +933,7 @@ export class SessionStore {
       first = Number(group.first);
       count += Number(size.count);
       bytes += Number(size.bytes);
+      if (count >= pageEvents || bytes >= pageBytes) break;
     }
     const events = first ? this.events(sessionId, first - 1, beforeSequence) : [];
     return {
@@ -824,40 +961,52 @@ export class SessionStore {
     payload: EventPayload,
     createdAt = new Date().toISOString(),
   ): SessionEvent {
+    return this.appendBatch(sessionId, runId, [payload], { createdAt }).events[0];
+  }
+  // The next native input can also consume a one-time notice about a move or a shell change.
+  // Commit that change with the input, its delivery intent and the run that owns it.
+  appendBatch(
+    sessionId: string,
+    runId: string,
+    payloads: EventPayload[],
+    {
+      createdAt = new Date().toISOString(),
+      noticeFor,
+    }: { createdAt?: string; noticeFor?: string } = {},
+  ) {
     const { session } = this.get(sessionId);
-    const event: SessionEvent = {
-      sessionId,
-      runId,
-      sequence: this.lastSequence(sessionId) + 1,
-      createdAt,
-      payload,
-    };
-    if (!stateReadings.has(payload.type)) session.updatedAt = event.createdAt;
-    if (payload.type === 'run.status')
-      session.activeRun = terminalStatuses.has(payload.status)
-        ? null
-        : {
-            id: runId,
-            status: payload.status,
-            connectionId: payload.connectionId,
-            ...(payload.surface ? { surface: payload.surface } : {}),
-            ...(payload.waiting ? { waiting: payload.waiting } : {}),
-            ...(payload.activity ? { activity: payload.activity } : {}),
-            ...(payload.holder ? { holder: payload.holder } : {}),
-          };
     this.database.exec('BEGIN');
     try {
-      this.database
-        .prepare('INSERT INTO events VALUES (?, ?, ?, ?)')
-        .run(sessionId, event.sequence, runId, JSON.stringify(event));
+      const notice = noticeFor ? this.updateNotice(session, noticeFor) : '';
+      let sequence = this.lastSequence(sessionId);
+      const insert = this.database.prepare('INSERT INTO events VALUES (?, ?, ?, ?)');
+      const events = payloads.map((payload): SessionEvent => {
+        const event = { sessionId, runId, sequence: ++sequence, createdAt, payload };
+        const result = insert.run(sessionId, sequence, runId, JSON.stringify(event));
+        this.preserveReadings(result, payload);
+        if (!stateReadings.has(payload.type)) session.updatedAt = createdAt;
+        if (payload.type === 'run.status')
+          session.activeRun = terminalStatuses.has(payload.status)
+            ? null
+            : {
+                id: runId,
+                status: payload.status,
+                connectionId: payload.connectionId,
+                ...(payload.surface ? { surface: payload.surface } : {}),
+                ...(payload.waiting ? { waiting: payload.waiting } : {}),
+                ...(payload.activity ? { activity: payload.activity } : {}),
+                ...(payload.holder ? { holder: payload.holder } : {}),
+              };
+        return event;
+      });
       this.save(session);
       this.database.exec('COMMIT');
+      return { events, notice };
     } catch (error) {
-      this.database.exec('ROLLBACK');
       this.known.delete(sessionId);
+      if (this.database.isTransaction) this.database.exec('ROLLBACK');
       throw error;
     }
-    return event;
   }
 
   delete(sessionId: string): void {
@@ -959,9 +1108,10 @@ export class SessionStore {
   // sessions. A session without a project has a folder of its own there, and so a directory of its own here.
   private rootFor(device: Device, path: string) {
     const key = pathKey(path);
-    this.database
+    const result = this.database
       .prepare('INSERT OR IGNORE INTO native_roots VALUES (?, ?, ?)')
       .run(device.id, key, randomUUID());
+    this.preserveReadings(result);
     const row = this.database
       .prepare('SELECT root FROM native_roots WHERE device_id = ? AND path_key = ?')
       .get(device.id, key)!;
@@ -983,16 +1133,38 @@ export class SessionStore {
   }
   // A computer goes by the name it last signed in with, in every session that is on it and in its projects.
   named(device: Device) {
-    this.database
-      .prepare('UPDATE projects SET device = ? WHERE device_id = ?')
-      .run(JSON.stringify(device), device.id);
-    const changed: Session[] = [];
-    for (const session of this.list())
-      if (session.device?.id === device.id && session.device.name !== device.name) {
+    const record = JSON.stringify(device);
+    const stamp = this.stamp();
+    if (this.lastName?.device === record && sameStamp(stamp, this.lastName.stamp)) return [];
+    let changed: Session[] = [];
+    this.database.exec('SAVEPOINT name_device');
+    try {
+      this.database
+        .prepare('UPDATE projects SET device = ? WHERE device_id = ? AND device <> ?')
+        .run(record, device.id, record);
+      changed = this.database
+        .prepare(
+          `SELECT metadata FROM sessions WHERE json_extract(metadata, '$.device.id') = ?
+          AND json_extract(metadata, '$.device.name') IS NOT ?`,
+        )
+        .all(device.id, device.name)
+        .map((row) => sessionSchema.parse(JSON.parse(String(row.metadata))))
+        .filter((session) => session.device?.name !== device.name)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      for (const session of changed) {
         session.device = device;
         this.save(session);
-        changed.push(session);
       }
+      this.database.exec('RELEASE name_device');
+    } catch (error) {
+      for (const session of changed) this.known.delete(session.id);
+      if (this.database.isTransaction)
+        this.database.exec('ROLLBACK TO name_device; RELEASE name_device');
+      throw error;
+    }
+    // Only cache the check against its original snapshot, and never a pending rename.
+    if (stamp) this.lastName = { stamp, device: record };
+    else for (const session of changed) this.known.delete(session.id);
     return changed;
   }
   // How Claude's commands run on a computer: the shells its SSH service last said it has, and the one of them the
@@ -1011,7 +1183,8 @@ export class SessionStore {
   equip(deviceId: string, shells: DeviceShell[]) {
     this.database
       .prepare(
-        'INSERT INTO device_shells VALUES (?, ?, NULL) ON CONFLICT(device_id) DO UPDATE SET shells = excluded.shells',
+        `INSERT INTO device_shells VALUES (?, ?, NULL) ON CONFLICT(device_id)
+        DO UPDATE SET shells = excluded.shells WHERE device_shells.shells <> excluded.shells`,
       )
       .run(deviceId, JSON.stringify(shells));
   }
@@ -1087,6 +1260,11 @@ export class SessionStore {
   // the sessions the service itself owns, whose project is on this server.
   notice(sessionId: string, server: string) {
     const { session } = this.get(sessionId);
+    const notice = this.updateNotice(session, server);
+    if (notice) this.save(session);
+    return notice;
+  }
+  private updateNotice(session: Session, server: string) {
     const said = session.prompt;
     if (!said || said.compacted) return '';
     this.nameShells(session);
@@ -1108,7 +1286,6 @@ export class SessionStore {
       shells: execution.shells,
       ...(execution.shell ? { shell: execution.shell } : {}),
     };
-    this.save(session);
     const paths = `The project directory is now ${JSON.stringify(session.projectPath)} (it was ${JSON.stringify(known.projectPath)}).`;
     if (here)
       return wasHere
@@ -1193,7 +1370,10 @@ export class SessionStore {
   }
   private save(session: Session) {
     const record = JSON.stringify(session);
-    this.database.prepare('UPDATE sessions SET metadata = ? WHERE id = ?').run(record, session.id);
+    const result = this.database
+      .prepare('UPDATE sessions SET metadata = ? WHERE id = ?')
+      .run(record, session.id);
+    this.preserveReadings(result);
     const entry = this.known.get(session.id);
     if (entry) entry.record = record;
   }

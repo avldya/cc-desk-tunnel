@@ -22,9 +22,13 @@ const token = 'web-integration-token-' + randomUUID();
 class Client {
   messages: ServerMessage[] = [];
   socket: WebSocket;
-  constructor(url: string, browser?: { cookie: string; path?: string; origin?: string }) {
+  constructor(
+    url: string,
+    browser?: { cookie: string; path?: string; origin?: string; directoryId?: string },
+  ) {
     this.socket = new WebSocket(
       url.replace('http', 'ws') + (browser ? `${browser.path ?? ''}/api/ws` : '/ws'),
+      browser?.directoryId ? ['ccdt-directory.' + browser.directoryId] : [],
       {
         ...(browser ? { origin: browser.origin ?? url, headers: { Cookie: browser.cookie } } : {}),
       },
@@ -101,8 +105,8 @@ async function fixture(t: TestContext, stepMs = 1) {
       data: (await response.json()) as { session: { id: string } },
     };
   }
-  async function browser(cookie: string, path = '') {
-    const client = new Client(url, { cookie, path });
+  async function browser(cookie: string, path = '', directoryId?: string) {
+    const client = new Client(url, { cookie, path, directoryId });
     clients.push(client);
     const ready = await client.open(true);
     return { client, ready };
@@ -215,6 +219,29 @@ test('wrong browser sign-ins never lock out a desktop at the same address', asyn
   for (let index = 0; index < 6; index++) assert.equal((await attempt()).status, 401);
   assert.equal((await attempt()).status, 429);
   await f.desktop();
+});
+
+test('browser directory reuse still requires a live login and reflects subsequent changes', async (t) => {
+  const f = await fixture(t);
+  const desktop = await f.desktop();
+  await desktop.request({ type: 'web.settings.update', values: { enabled: true } });
+  const signed = await f.login();
+  const first = await f.browser(signed.cookie);
+  assert.equal(first.ready.type, 'ready');
+  const { directoryId } = first.ready;
+  assert.ok(directoryId);
+  first.client.socket.close();
+  await once(first.client.socket, 'close');
+  const second = await f.browser(signed.cookie, '', directoryId);
+  assert.equal(second.ready.type, 'ready');
+  assert.equal(second.ready.directoryUnchanged, true);
+  assert.equal(second.ready.browser?.sessionId, signed.data.session.id);
+  const created = await second.client.request({ type: 'server.session.create', title: 'first' });
+  assert.ok(created.ok && created.sessionId);
+  const last = await f.browser(signed.cookie, '', directoryId);
+  assert.equal(last.ready.type, 'ready');
+  assert.equal(last.ready.directoryUnchanged, undefined);
+  assert.equal(last.ready.sessions[0]?.id, created.sessionId);
 });
 
 test('browser sessions belong to the stable server device, survive restart, and remain operable from desktop', async (t) => {

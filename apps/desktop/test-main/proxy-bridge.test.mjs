@@ -56,6 +56,35 @@ test('local browser test bridge only accepts its explicitly configured origin', 
   }
 });
 
+test('an upstream that strips the directory negotiation allows a full retry', async (t) => {
+  const { createServer } = await import('node:https');
+  const { X509Certificate, randomUUID } = await import('node:crypto');
+  const { once } = await import('node:events');
+  const { WebSocketServer } = await import('ws');
+  const { defaultCertificate } = await import('../../server/test/fixtures/web-certificates.ts');
+  const service = createServer(defaultCertificate);
+  const wss = new WebSocketServer({ server: service, path: '/ws', handleProtocols: () => false });
+  service.listen(0, '127.0.0.1');
+  await once(service, 'listening');
+  const bridge = await openProxyBridge(
+    {
+      url: `wss://127.0.0.1:${service.address().port}/ws`,
+      fingerprint: new X509Certificate(defaultCertificate.cert).fingerprint256,
+      tunnel: false,
+    },
+    {},
+  );
+  t.after(async () => {
+    await bridge.close();
+    for (const client of wss.clients) client.terminate();
+    await new Promise((done) => wss.close(done));
+    await new Promise((done) => service.close(done));
+  });
+  const local = new WebSocket(bridge.url, 'ccdt-directory.' + randomUUID());
+  const [raw] = await once(local, 'message');
+  assert.equal(JSON.parse(raw.toString()).code, 'connection_lost');
+});
+
 test('connection waits take the defaults unless given sensible seconds, and the whole outlasts SSH', () => {
   assert.deepEqual(connectionWaits(undefined), { connect: 15000, ssh: 10000, ready: 45000 });
   assert.deepEqual(connectionWaits({ connect: 4, ssh: '30', ready: 601 }), {
@@ -152,6 +181,7 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
     const received = [];
     let carrierSession;
     const connectionId = randomUUID();
+    const protocols = [];
     const secret = 's'.repeat(43);
 
     wss.on('connection', (socket) => {
@@ -168,6 +198,7 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
         }
         // Control connection: authenticate -> ready -> tunnel.offer -> wait for credentials -> tunnel.ready.
         received.push(first);
+        protocols.push(socket.protocol);
         socket.send(
           JSON.stringify({
             type: 'ready',
@@ -181,6 +212,20 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
           }),
         );
         if (first.tunnel !== false) {
+          if (socket.protocol)
+            socket.send(
+              JSON.stringify({
+                type: 'projects',
+                projects: [
+                  {
+                    device: { id: randomUUID(), name: 'pc' },
+                    path: 'D:\\work',
+                    root: randomUUID(),
+                    createdAt: new Date().toISOString(),
+                  },
+                ],
+              }),
+            );
           socket.send(JSON.stringify({ type: 'tunnel.offer', connectionId, secret }));
         }
         socket.on('message', (raw) => {
@@ -203,6 +248,7 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
     return {
       url: `wss://127.0.0.1:${https.address().port}/ws`,
       received,
+      protocols,
       getCarrier: () => carrierSession,
     };
   }
@@ -242,7 +288,10 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   );
   t.after(() => bridge.close());
 
-  const local = new WebSocket(bridge.url);
+  const directory = 'ccdt-directory.' + randomUUID();
+  const local = new WebSocket(bridge.url, directory);
+  const replies = [];
+  local.on('message', (raw) => replies.push(JSON.parse(raw.toString())));
   await once(local, 'open');
   local.send(JSON.stringify({ type: 'auth', protocolVersion: 32, token: 't'.repeat(32) }));
 
@@ -258,6 +307,8 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
     'ready mcp.offer',
   );
   assert.equal(readyOffer.servers[0].transport, 'stdio');
+  assert.deepEqual(service.protocols, [directory]);
+  assert.equal(replies.find((m) => m.type === 'ready').projects[0]?.path, 'D:\\work');
   assert.ok(readyOffer.servers[0].tools > 0);
   const serialized = JSON.stringify(readyOffer);
   assert.equal(serialized.includes('never-sent-over-wire'), false);

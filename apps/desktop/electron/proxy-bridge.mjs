@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { WebSocket, WebSocketServer, createWebSocketStream } from 'ws';
 import {
+  directoryProtocolSchema,
   serverMessageSchema,
   MAX_FRAME_BYTES,
   TUNNEL_TARGETS,
@@ -223,7 +224,10 @@ export async function openProxyBridge(
   wss.on('connection', (local) => {
     // CA verification completes at TLS handshake; explicit pins are checked before sending credentials.
     const route = { proxy: null };
-    const remote = new WebSocket(address, {
+    const protocols = directoryProtocolSchema.safeParse(local.protocol).success
+      ? [local.protocol]
+      : [];
+    const remote = new WebSocket(address, protocols, {
       // Node's HTTP client also takes the connection through this callback once it is ready.
       createConnection: (_options, created) => {
         connectService(address, config, binaries.resolveProxy, route).then(
@@ -247,7 +251,16 @@ export async function openProxyBridge(
     const current = pair;
     const queue = [];
     let verified = false;
+    // ws rejects an upgrade if a middlebox removes the requested subprotocol.
+    // A reconnect consumes its one offer, so the next attempt asks for a full
+    // directory without changing TLS verification or the authentication frame.
+    let refusedDirectory = false;
+    if (protocols.length)
+      remote.once('upgrade', (response) => {
+        refusedDirectory = response.headers['sec-websocket-protocol'] !== protocols[0];
+      });
     let nativeReady;
+    let pendingSessions;
     let offerReceived = false;
     const target = `${address.hostname}:${address.port || 443}`;
     const began = Date.now();
@@ -384,6 +397,17 @@ export async function openProxyBridge(
         fail(phrase('desktop:bridge.badServiceMessage'));
         return;
       }
+      // The renderer sees updates while SSH starts. A delayed full ready must not
+      // undo them. On a directory hit the renderer already holds the updated list.
+      if (nativeReady && !nativeReady.directoryUnchanged) {
+        if (message.type === 'projects') nativeReady.projects = message.projects;
+        if (message.type === 'session.updated' || message.type === 'session.deleted') {
+          pendingSessions ??= new Map();
+          const id = message.session?.id ?? message.sessionId;
+          pendingSessions.delete(id);
+          pendingSessions.set(id, message.session);
+        }
+      }
       if (message.type === 'web.settings.state')
         webUrl = message.values.enabled ? (message.values.url ?? null) : null;
       if (message.type === 'devices' && ownDeviceId) {
@@ -479,7 +503,14 @@ export async function openProxyBridge(
         log(
           `Connected as ${message.connectionId.slice(0, 8)} to service ${nativeReady.version ?? 'of unknown version'}; commands can run.`,
         );
+        if (pendingSessions) {
+          const sessions = nativeReady.sessions.filter((item) => !pendingSessions.has(item.id));
+          for (const session of pendingSessions.values()) if (session) sessions.push(session);
+          nativeReady.sessions = sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+          pendingSessions = undefined;
+        }
         if (local.readyState === WebSocket.OPEN) local.send(JSON.stringify(nativeReady));
+        nativeReady = undefined;
         carried = true;
         carrying(true);
         offerForwards();
@@ -506,7 +537,9 @@ export async function openProxyBridge(
             `${address.hostname}:${address.port || 443}`,
             socket === remote ? route.proxy : null,
           ),
-          socket === remote && passing(error) ? 'connection_lost' : 'client_failed',
+          socket === remote && (refusedDirectory || passing(error))
+            ? 'connection_lost'
+            : 'client_failed',
         ),
       );
     }

@@ -44,6 +44,10 @@ export const INSTRUCTIONS_LIMIT = 64_000;
 // The longest plan the user may hand back edited, or feedback on one, in characters; within MAX_FRAME_BYTES too.
 export const PLAN_LIMIT = 60_000;
 const id = z.uuid();
+// An optional WebSocket subprotocol on reconnect. The first auth frame has to stay
+// readable by older services (including when the client is asking for an upgrade).
+export const directoryProtocol = (revision: string) => 'ccdt-directory.' + revision;
+export const directoryProtocolSchema = z.string().regex(/^ccdt-directory\.[a-f0-9-]{36}$/);
 // A path tells its own system: a Windows one begins with a drive letter or two backslashes, anything else is
 // a POSIX one. Sessions of both kinds can be in one list, each from the computer it is on.
 export const isWindowsPath = (path: string) => /^[a-z]:[\\/]|^\\\\/i.test(path);
@@ -1167,6 +1171,10 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
     client: installerSchema.optional(),
     sessions: z.array(sessionSchema),
     projects: z.array(projectSchema),
+    // Only a client offering this exact revision can receive empty arrays in lieu of
+    // the directory. All other ready fields describe the new connection as usual.
+    directoryId: id.optional(),
+    directoryUnchanged: z.literal(true).optional(),
     // Names the stored history: it changes when history is rewritten, and what a client kept of the old goes.
     // Without it a client keeps nothing.
     historyId: id.optional(),

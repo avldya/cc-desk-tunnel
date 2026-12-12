@@ -348,6 +348,17 @@ test('malformed frames and invalid commands never create sessions', async (t) =>
     'connection.error',
   );
   assert.equal(f.server.store.list().length, 0);
+  for (const type of [
+    'session.history.next',
+    'terminal.ack',
+    'tunnel.credentials',
+    'device',
+    'leave',
+  ]) {
+    client.socket.send(JSON.stringify({ type, invalid: true }));
+    const rejected = await client.wait((message) => message.type === 'connection.error');
+    assert.ok(rejected.type === 'connection.error' && rejected.code === 'invalid_command');
+  }
   client.socket.send('not JSON');
   const error = await client.wait((message) => message.type === 'connection.error');
   assert.ok(error.type === 'connection.error' && error.code === 'invalid_json');

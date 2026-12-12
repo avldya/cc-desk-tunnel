@@ -27,6 +27,7 @@ import {
   commandSchema,
   continues,
   deviceIdentitySchema,
+  directoryProtocol,
   isFragment,
   historyControlSchema,
   leaveSchema,
@@ -57,6 +58,7 @@ import type {
   Fragment,
   ServerMessage,
   Session,
+  SessionEvent,
   TerminalControl,
   ForwardOffer,
   McpOffer,
@@ -131,8 +133,9 @@ import { UsageLog, createUsageReceiver, telemetryEnvironment } from './usage.ts'
 import { WebAccess } from './web-access.ts';
 import { browserActivity, browserCommands, isWebCommand } from './web-commands.ts';
 
-type Peer = {
-  socket: WebSocket;
+import { send, type ControlPeer } from './control-output.ts';
+
+type Peer = ControlPeer & {
   id: string;
   address: string;
   authenticated: boolean;
@@ -329,8 +332,9 @@ export function createProxyServer(options: ServerOptions) {
   const store = new SessionStore(options.dataDir);
   const usage = new UsageLog(store.database);
   const usageReceiver = options.claude ? createUsageReceiver(usage) : undefined;
-  const peers = new Set<Peer>();
-  quotas.wanted = () => [...peers].some((peer) => peer.quotaWanted);
+  // Carriers and file panels bind to one live control connection by its random id.
+  const peers = new Map<string, Peer>();
+  quotas.wanted = () => [...peers.values()].some((peer) => peer.quotaWanted);
   // The quota is the account's: every connection hears each change, and the usage periods follow it.
   quotas.changed = (quota) => {
     if (quota.rateLimits?.available) usage.observe(quota.rateLimits);
@@ -367,7 +371,7 @@ export function createProxyServer(options: ServerOptions) {
     }),
     () => plugins.any(),
     (sessionId) =>
-      [...peers].some((peer) => peer.authenticated && peer.viewing === sessionId) ||
+      [...peers.values()].some((peer) => peer.authenticated && peer.viewing === sessionId) ||
       (!!terminals.get(sessionId)?.owner && terminals.get(sessionId)?.focused === true),
     (event) => plugins.dispatch(event),
     (sessionId, kind) => broadcast({ type: 'session.notice', sessionId, kind }),
@@ -551,17 +555,10 @@ export function createProxyServer(options: ServerOptions) {
     handOver(request, socket, head, throttle, address, { origin: originOf(request) });
   });
 
-  function send(peer: Peer, message: ServerMessage) {
-    // History benefits from compression; small live events and control replies do not need it.
-    if (peer.socket.readyState === WebSocket.OPEN)
-      peer.socket.send(JSON.stringify(message), {
-        compress: message.type === 'session.snapshot' || message.type === 'session.history.part',
-      });
-  }
-  function broadcast(message: ServerMessage, sessionId?: string) {
-    for (const peer of peers) {
+  function broadcast(message: ServerMessage, sessionId?: string, text?: string) {
+    for (const peer of peers.values()) {
       if (peer.authenticated && (!sessionId || peer.subscriptions.has(sessionId)))
-        send(peer, message);
+        send(peer, message, (text ??= JSON.stringify(message)));
     }
   }
   // Where a session is made or moved to: the computer of the connection, or another of the user's that is
@@ -576,13 +573,13 @@ export function createProxyServer(options: ServerOptions) {
     return device;
   }
   // Tells every window the projects when they changed.
-  let projectList = JSON.stringify(store.projects());
+  let projectList = JSON.stringify({ type: 'projects', projects: store.projects() });
   function announceProjects() {
-    const projects = store.projects();
-    const text = JSON.stringify(projects);
+    const message = { type: 'projects' as const, projects: store.projects() };
+    const text = JSON.stringify(message);
     if (text === projectList) return;
     projectList = text;
-    broadcast({ type: 'projects', projects });
+    broadcast(message, undefined, text);
   }
   function deviceOf(peer: Peer) {
     if (!peer.device) throw new DomainError('device_unknown', phrase('service:device.unknown'));
@@ -628,7 +625,7 @@ export function createProxyServer(options: ServerOptions) {
       devices: [
         // The service itself is always there. It is listed once it has sessions, with Web on or off, so a
         // desktop that never used it is told of its computers just as before.
-        ...(store.list().some((session) => session.device?.id === serverDevice.id)
+        ...(store.hasDevice(serverDevice.id)
           ? [{ ...serverDevice, ready: true, server: true as const }]
           : []),
         ...[...seats.values()].flatMap((seat) => {
@@ -677,12 +674,13 @@ export function createProxyServer(options: ServerOptions) {
     );
   }
   function announce() {
-    if (options.tunnel && !closing) reachable();
+    if (closing) return;
+    if (options.tunnel) reachable();
     const message = devices();
     const text = JSON.stringify(message);
-    if (closing || text === presence) return;
+    if (text === presence) return;
     presence = text;
-    broadcast(message);
+    broadcast(message, undefined, text);
   }
   function room() {
     if (!options.claude) return;
@@ -728,8 +726,11 @@ export function createProxyServer(options: ServerOptions) {
     { at, quiet = false, untold = false }: { at?: string; quiet?: boolean; untold?: boolean } = {},
   ) {
     const event = store.append(sessionId, runId, payload, at);
-    if (!quiet) broadcast({ type: 'session.event', event }, sessionId);
-    if (!untold) events.observe(event);
+    publishRecord(event, quiet, untold);
+    return event;
+  }
+  function publishRecord(event: SessionEvent, quiet: boolean, untold = false) {
+    const { sessionId, payload } = event;
     if (payload.type === 'native.metrics' && payload.cacheTtl)
       compactions.arm(
         sessionId,
@@ -740,7 +741,15 @@ export function createProxyServer(options: ServerOptions) {
       );
     else if (payload.type === 'message.user' || payload.type === 'native.compact')
       compactions.cancel(sessionId);
-    return event;
+    if (!quiet) broadcast({ type: 'session.event', event }, sessionId);
+    if (!untold) {
+      try {
+        events.observe(event);
+      } catch {
+        // Plugin failures must not mask a committed event or its directory update.
+        console.warn(`Could not notify observers of ${payload.type} event ${event.sequence}.`);
+      }
+    }
   }
   // Each session's last turn sets when it is compacted while idle, as after the service starts or the setting changes.
   function armCompactions() {
@@ -824,8 +833,36 @@ export function createProxyServer(options: ServerOptions) {
   function settle(run: Run) {
     const open = run.open;
     if (!open) return;
+    const event = store.append(run.sessionId, run.id, open);
     run.open = undefined;
-    record(run.sessionId, run.id, open, { untold: run.unasked });
+    publishRecord(event, false, run.unasked);
+  }
+  // Flush preceding output in the same transaction. Keep it open on rollback and expose
+  // the run to watchers only once every record, including any input intent, is durable.
+  function recordBatch(run: Run, payloads: EventPayload[], committed?: () => void) {
+    const { events: records, notice } = store.appendBatch(
+      run.sessionId,
+      run.id,
+      run.open ? [run.open, ...payloads] : payloads,
+      {
+        noticeFor:
+          run.input && payloads.some((item) => item.type === 'message.user')
+            ? serverDevice.id
+            : undefined,
+      },
+    );
+    run.open = undefined;
+    committed?.();
+    for (const event of records) {
+      // A broken observer must not strand a committed input before the SDK can take it.
+      try {
+        publishRecord(event, false, run.unasked);
+        if (event.payload.type === 'run.status') updated(run.sessionId);
+      } catch {
+        console.warn(`Could not announce committed ${event.payload.type} event ${event.sequence}.`);
+      }
+    }
+    return notice;
   }
   function emit(run: Run, payload: EventPayload) {
     // A background task's word of itself is for whoever is watching now.
@@ -847,8 +884,7 @@ export function createProxyServer(options: ServerOptions) {
       if (run.open.text.length >= OPEN_LIMIT) settle(run);
       return;
     }
-    settle(run);
-    record(run.sessionId, run.id, payload, { untold: run.unasked });
+    recordBatch(run, [payload]);
     if (payload.type === 'native.title' && store.get(run.sessionId).session.autoTitle)
       broadcast({
         type: 'session.updated',
@@ -860,7 +896,6 @@ export function createProxyServer(options: ServerOptions) {
         type: 'session.updated',
         session: store.adoptMode(run.sessionId, payload.permissionMode),
       });
-    if (payload.type === 'run.status') updated(run.sessionId);
   }
   // The CLI reports its model requests a moment after the turn ends. Wait for as many as the turn made, then
   // record what they add up to; whatever has not come by then is left out and the figures are marked partial.
@@ -1194,7 +1229,7 @@ export function createProxyServer(options: ServerOptions) {
       throw new DomainError('native_busy', phrase('service:account.statusAfterRun'));
     assertNativeStart();
     const resume = !terminals.has(command.sessionId);
-    const last = resume ? null : store.lastMetrics(command.sessionId);
+    const last = store.lastMetrics(command.sessionId);
     mutations.set(command.sessionId, 'status');
     const controller = new AbortController();
     const closed = () => controller.abort();
@@ -1206,7 +1241,7 @@ export function createProxyServer(options: ServerOptions) {
         nativeRoot(command.sessionId),
         command.sessionId,
         controller.signal,
-        { asked: command.quota, previous: store.lastMetrics(command.sessionId)?.usage, resume },
+        { asked: command.quota, previous: last?.usage, resume },
       );
       for (const read of events) {
         const payload: EventPayload =
@@ -1772,7 +1807,8 @@ export function createProxyServer(options: ServerOptions) {
           force: true,
         });
         broadcast({ type: 'session.deleted', sessionId: command.sessionId });
-        for (const other of peers) other.subscriptions.delete(command.sessionId);
+        for (const other of peers.values()) other.subscriptions.delete(command.sessionId);
+        if (session.device?.id === serverDevice.id) announce();
       } else {
         broadcast({
           type: 'session.updated',
@@ -1895,6 +1931,27 @@ export function createProxyServer(options: ServerOptions) {
       mutations.delete(command.sessionId);
     }
   }
+  // Old versions could stop between recording a message and recording its submission. A restart
+  // writes its own tool results and cancellation, neither of which says the message was delivered.
+  // Leave imported and simulated history intact: missing evidence is not proof of a failed send.
+  function interruptedMessage([first, second]: EventPayload[]) {
+    const next =
+      first?.type === 'run.status' && first.status === 'running' && first.surface !== 'terminal'
+        ? second
+        : first;
+    if (!next) return true;
+    if (next.type === 'tool.result')
+      return (
+        next.phrase?.key === 'service:tool.restartedUnknown' ||
+        next.phrase?.key === 'service:tool.restartedSimulated'
+      );
+    return (
+      next.type === 'run.status' &&
+      next.status === 'cancelled' &&
+      typeof next.reason === 'object' &&
+      next.reason.key === 'service:stopped.serviceRestarted'
+    );
+  }
   // A message starts a run on the computer the session is on, or joins the native run going there. Compacting
   // is the native /compact command sent as a message. The service compacts an idle session from no connection
   // (`peer` absent; see `compactIdle`).
@@ -1920,9 +1977,21 @@ export function createProxyServer(options: ServerOptions) {
         !!existing.payload.continued !== continued
       )
         throw new DomainError('request_conflict', phrase('service:request.conflict'));
+      if (
+        runs.get(command.sessionId)?.id !== existing.runId &&
+        interruptedMessage(store.afterMessage(existing))
+      )
+        throw new DomainError('delivery_unconfirmed', phrase('session:delivery.unconfirmed'));
       return;
     }
     assertNativeStart();
+    const message: EventPayload = {
+      type: 'message.user',
+      messageId: command.requestId,
+      text,
+      scenario,
+      ...(continued ? { continued } : {}),
+    };
     if (continued && session.activeRun)
       throw new DomainError('run_active', phrase('service:run.active'));
     if (session.activeRun) {
@@ -1931,14 +2000,12 @@ export function createProxyServer(options: ServerOptions) {
         throw new DomainError('run_active', phrase('service:run.active'));
       if (active.controller.signal.aborted)
         throw new DomainError('run_finishing', phrase('service:run.stopping'));
-      active.input.assertWritable();
-      peer?.subscriptions.add(command.sessionId);
-      active.unasked = false;
-      active.countdowns.reset();
-      emit(active, { type: 'message.user', messageId: command.requestId, text, scenario });
-      active.input.submit(
-        command.requestId,
-        store.notice(command.sessionId, serverDevice.id) + text,
+      active.input.submit(command.requestId, text, (submitted) =>
+        recordBatch(active, [message, submitted], () => {
+          peer?.subscriptions.add(command.sessionId);
+          active.unasked = false;
+          active.countdowns.reset();
+        }),
       );
       // A message sent while Claude waits on its question is the user's answer in the chat instead.
       for (const approvalId of [...active.questions])
@@ -1949,7 +2016,6 @@ export function createProxyServer(options: ServerOptions) {
       throw new DomainError('native_busy', phrase('service:run.statusReading'));
     const device = peer ? target(peer, session) : session.device!.id;
     room();
-    peer?.subscriptions.add(command.sessionId);
     const run: Run = {
       id: randomUUID(),
       sessionId: command.sessionId,
@@ -1966,19 +2032,21 @@ export function createProxyServer(options: ServerOptions) {
       controls: {},
       stats: inOrder(),
     };
-    runs.set(command.sessionId, run);
-    if (options.claude) run.input = new NativeInput(run.sessionId, (event) => emit(run, event));
-    emit(run, {
-      type: 'message.user',
-      messageId: command.requestId,
-      text,
-      scenario,
-      ...(continued ? { continued } : {}),
-    });
-    emit(run, { type: 'run.status', status: 'running', connectionId: run.connectionId });
-    // What Claude's system prompt no longer has right is told to it with this message; the transcript shows the
-    // user's own text.
-    run.input?.submit(command.requestId, store.notice(command.sessionId, serverDevice.id) + text);
+    const running: EventPayload = {
+      type: 'run.status',
+      status: 'running',
+      connectionId: run.connectionId,
+    };
+    const started = () => {
+      runs.set(command.sessionId, run);
+      peer?.subscriptions.add(command.sessionId);
+    };
+    if (options.claude) {
+      run.input = new NativeInput(run.sessionId, (event) => emit(run, event));
+      run.input.submit(command.requestId, text, (submitted) =>
+        recordBatch(run, [message, running, submitted], started),
+      );
+    } else recordBatch(run, [message, running], started);
     track(
       options.claude
         ? native(run)
@@ -2495,6 +2563,16 @@ export function createProxyServer(options: ServerOptions) {
     releases.current
       ? (({ version, size, sha256 }) => ({ version, size, sha256 }))(releases.current)
       : undefined;
+  // Reuse the caller's copy, never a second in-memory copy of everyone's sessions.
+  // Local writes (including rollbacks) and commits by other SQLite handles both
+  // invalidate the offer. Restarting the service always produces a new random id.
+  function directory(peer: Peer) {
+    const directoryId = store.directoryId();
+    if (directoryId && peer.socket.protocol === directoryProtocol(directoryId))
+      return { directoryId, directoryUnchanged: true as const, sessions: [], projects: [] };
+    return { directoryId, sessions: store.list(), projects: store.projects() };
+  }
+
   // The first frame must authenticate; a desktop client also asks for its execution channel here.
   function authenticate(peer: Peer, value: unknown) {
     if (peer.browser) {
@@ -2515,8 +2593,7 @@ export function createProxyServer(options: ServerOptions) {
         adapter,
         model: options.claude?.model,
         version,
-        sessions: store.list(),
-        projects: store.projects(),
+        ...directory(peer),
         historyId: store.historyId,
         serverDeviceId: serverDevice.id,
         quota: quotas.current(),
@@ -2574,8 +2651,7 @@ export function createProxyServer(options: ServerOptions) {
       version,
       update: updates?.state,
       client: installer(),
-      sessions: store.list(),
-      projects: store.projects(),
+      ...directory(peer),
       historyId: store.historyId,
       serverDeviceId: serverDevice.id,
       quota: quotas.current(),
@@ -2610,10 +2686,8 @@ export function createProxyServer(options: ServerOptions) {
   // against the address; a carrier arriving after its tunnel ended is an ordinary race of disconnecting.
   function attachCarrier(peer: Peer, value: unknown) {
     const attach = tunnelCarrierSchema.safeParse(value);
-    const tunnel = attach.success
-      ? [...peers].find((owner) => owner.authenticated && owner.id === attach.data.connectionId)
-          ?.tunnel
-      : undefined;
+    const owner = attach.success ? peers.get(attach.data.connectionId) : undefined;
+    const tunnel = owner?.authenticated ? owner.tunnel : undefined;
     if (!attach.success || !tunnel) {
       peer.socket.close(TUNNEL_CLOSE.unknown, 'Unknown tunnel');
       return false;
@@ -2623,7 +2697,7 @@ export function createProxyServer(options: ServerOptions) {
       peer.socket.close(TUNNEL_CLOSE.refused, 'Unauthorized');
       return false;
     }
-    peers.delete(peer);
+    peers.delete(peer.id);
     peer.socket.removeAllListeners('message');
     if (!tunnel.attachCarrier(peer.socket)) {
       peer.socket.close(TUNNEL_CLOSE.unknown, 'Unknown tunnel');
@@ -2635,10 +2709,8 @@ export function createProxyServer(options: ServerOptions) {
   // Like a channel it is no peer: it carries one SSH connection, served by `files`, and ends with its owner.
   function attachFiles(peer: Peer, value: unknown) {
     const attach = filesAttachSchema.safeParse(value);
-    const owner = attach.success
-      ? [...peers].find((other) => other.authenticated && other.id === attach.data.connectionId)
-      : undefined;
-    if (!attach.success || !owner?.tunnel || !files?.state) {
+    const owner = attach.success ? peers.get(attach.data.connectionId) : undefined;
+    if (!attach.success || !owner?.authenticated || !owner.tunnel || !files?.state) {
       peer.socket.close(TUNNEL_CLOSE.unknown, 'Unknown tunnel');
       return false;
     }
@@ -2655,7 +2727,7 @@ export function createProxyServer(options: ServerOptions) {
     fileConnections.set(owner.id, open);
     open.add(peer.socket);
     peer.socket.once('close', () => open.delete(peer.socket));
-    peers.delete(peer);
+    peers.delete(peer.id);
     peer.socket.removeAllListeners('message');
     const stream = createWebSocketStream(peer.socket);
     stream.on('error', () => peer.socket.terminate());
@@ -2711,7 +2783,7 @@ export function createProxyServer(options: ServerOptions) {
     }
     track(
       tunnel.offer(forwards).then((states) => {
-        if (!peers.has(peer) || peer.tunnel !== tunnel) return;
+        if (!peers.has(peer.id) || peer.tunnel !== tunnel) return;
         peer.forwardStates = { states, at: Date.now() };
         send(peer, { type: 'forward.state', forwards: states });
         announce();
@@ -2797,14 +2869,14 @@ export function createProxyServer(options: ServerOptions) {
     const seat = seats.get(id!);
     if (!seat || !seat.door) return { outcome: 'offline', ...(host ? { name: host } : {}) };
     const name = seat.place.name;
-    const peer = [...seat.peers].findLast((other) => other.forwardConsent && peers.has(other));
+    const peer = [...seat.peers].findLast((other) => other.forwardConsent && peers.has(other.id));
     if (!peer) return { outcome: 'unasked', name };
     if (
       seat.door.forwards().some((forward) => forward.port === request.port) ||
       !(await portFree(request.port))
     )
       return { outcome: 'used', name };
-    if (closing || signal.aborted || !peers.has(peer)) return { outcome: 'timeout', name };
+    if (closing || signal.aborted || !peers.has(peer.id)) return { outcome: 'timeout', name };
     // Checked after the wait above, so that two requests at once cannot both be put to the user.
     if ([...forwardAsks.values()].some((ask) => ask.device === seat.device))
       return { outcome: 'busy', name };
@@ -2834,7 +2906,8 @@ export function createProxyServer(options: ServerOptions) {
       });
       asking(name);
     });
-    if (answer === 'late' && peers.has(peer)) send(peer, { type: 'forward.withdrawn', requestId });
+    if (answer === 'late' && peers.has(peer.id))
+      send(peer, { type: 'forward.withdrawn', requestId });
     if (answer !== 'yes')
       return {
         outcome: answer === 'no' ? 'declined' : answer === 'late' ? 'timeout' : 'offline',
@@ -2965,7 +3038,7 @@ export function createProxyServer(options: ServerOptions) {
     const seat = seats.get(peer.device.id);
     if (!seat?.door) return;
     await seat.opening;
-    if (peers.has(peer) && seat.peers.has(peer)) seat.door.use(peer.tunnel);
+    if (peers.has(peer.id) && seat.peers.has(peer)) seat.door.use(peer.tunnel);
     announce();
     // One that has not said yet does so once it is ready, and the runs take its servers up then.
     if (mcpOffered.has(peer.tunnel)) refreshRunMcps(seat.device);
@@ -2991,7 +3064,10 @@ export function createProxyServer(options: ServerOptions) {
   // person is in a browser meanwhile, where a phone may suspend the page or a laptop drop its network, and the
   // link is shown again to the connection that comes back; the sign-in ends by itself after its timeout.
   function release(peer: Peer) {
-    peers.delete(peer);
+    peers.delete(peer.id);
+    // Auxiliary sockets and incomplete sign-ins never joined a device. Their own
+    // close listeners release the channel or file handle and the admission slot.
+    if (!peer.authenticated) return;
     for (const ask of forwardAsks.values()) if (ask.peer === peer) ask.answer();
     peer.history?.cancel();
     for (const terminal of terminals.values())
@@ -2999,6 +3075,8 @@ export function createProxyServer(options: ServerOptions) {
       // A client that said it is leaving closed its window: the terminal ends, as a local CLI's would.
       else if (!peer.left) detachTerminal(terminal);
       else {
+        // No renderer remains to acknowledge the tail of a closing terminal.
+        terminal.process?.detach();
         const task = terminal.process?.close();
         if (task) track(task);
       }
@@ -3014,7 +3092,7 @@ export function createProxyServer(options: ServerOptions) {
           options.claude ? 'service:stopped.disconnectedNative' : 'service:stopped.disconnected',
         );
         if (peer.left || !waiting || !graceMs) vacate(seat, gone);
-        else
+        else {
           seat.away = setTimeout(
             () =>
               vacate(
@@ -3023,12 +3101,13 @@ export function createProxyServer(options: ServerOptions) {
               ),
             graceMs,
           );
-      }
+          announce();
+        }
+      } else announce();
     }
     if (peer.tunnel) track(peer.tunnel.close(), tunnelTasks);
     for (const socket of fileConnections.get(peer.id) ?? []) socket.terminate();
     fileConnections.delete(peer.id);
-    announce();
   }
 
   wss.on(
@@ -3054,11 +3133,11 @@ export function createProxyServer(options: ServerOptions) {
         responses: new Map(),
         completedResponses: new Set(),
       };
-      peers.add(peer);
+      peers.set(peer.id, peer);
       // Browsers wait for sign-in in places of their own, so that they cannot crowd out desktops.
       const gate = peer.browser ? web.throttle : throttle;
       if (peer.browser && !web.attach(peer.browser, socket)) {
-        peers.delete(peer);
+        peers.delete(peer.id);
         gate.leave(address);
         socket.close(4001, 'Browser session unavailable');
         return;
@@ -3100,11 +3179,14 @@ export function createProxyServer(options: ServerOptions) {
           socket.close(4002, 'Invalid frame');
           return;
         }
+        // Use the discriminator for routing only. Every accepted frame still passes
+        // its complete schema, including strict field and payload size checks.
+        const type = (value as { type?: unknown } | null)?.type;
         if (!peer.authenticated) {
           // Only the first frame signs in. What a refused client sent after it is not another attempt.
           if (greeted) return;
           greeted = true;
-          const kind = !peer.browser && (value as { type?: unknown } | null)?.type;
+          const kind = !peer.browser && type;
           if (
             kind === 'tunnel.carrier'
               ? attachCarrier(peer, value)
@@ -3123,11 +3205,10 @@ export function createProxyServer(options: ServerOptions) {
             socket.close(4001, 'Browser session ended');
             return;
           }
-          if (webActivitySchema.safeParse(value).success) {
+          if (type === 'web.activity' && webActivitySchema.safeParse(value).success) {
             web.touch(peer.browser);
             return;
           }
-          const type = (value as { type?: unknown } | null)?.type;
           if (
             type === 'device' ||
             type === 'auth' ||
@@ -3141,29 +3222,30 @@ export function createProxyServer(options: ServerOptions) {
             return;
           }
         }
-        const credentials = tunnelCredentialsSchema.safeParse(value);
-        if (credentials.success) {
+        const credentials =
+          type === 'tunnel.credentials' ? tunnelCredentialsSchema.safeParse(value) : undefined;
+        if (credentials?.success) {
           registerTunnel(peer, credentials.data);
           return;
         }
-        const offer = forwardOfferSchema.safeParse(value);
-        if (offer.success) {
+        const offer = type === 'forward.offer' ? forwardOfferSchema.safeParse(value) : undefined;
+        if (offer?.success) {
           offerForwards(peer, offer.data.forwards);
           return;
         }
-        const answer = forwardAnswerSchema.safeParse(value);
-        if (answer.success) {
+        const answer = type === 'forward.answer' ? forwardAnswerSchema.safeParse(value) : undefined;
+        if (answer?.success) {
           const ask = forwardAsks.get(answer.data.requestId);
           if (ask?.peer === peer) ask.answer(answer.data.accepted);
           return;
         }
-        const mcpOffer = mcpOfferSchema.safeParse(value);
-        if (mcpOffer.success) {
+        const mcpOffer = type === 'mcp.offer' ? mcpOfferSchema.safeParse(value) : undefined;
+        if (mcpOffer?.success) {
           offerMcps(peer, mcpOffer.data.servers);
           return;
         }
-        const identity = deviceIdentitySchema.safeParse(value);
-        if (identity.success) {
+        const identity = type === 'device' ? deviceIdentitySchema.safeParse(value) : undefined;
+        if (identity?.success) {
           if (identity.data.id === serverDevice.id) {
             socket.close(4003, 'Reserved device');
             return;
@@ -3196,18 +3278,24 @@ export function createProxyServer(options: ServerOptions) {
           track(adopt(peer), tunnelTasks);
           return;
         }
-        if (leaveSchema.safeParse(value).success) {
+        if (type === 'leave' && leaveSchema.safeParse(value).success) {
           peer.left = true;
           return;
         }
-        const control = terminalControlSchema.safeParse(value);
-        if (control.success) {
+        const control =
+          type === 'terminal.input' || type === 'terminal.resize' || type === 'terminal.ack'
+            ? terminalControlSchema.safeParse(value)
+            : undefined;
+        if (control?.success) {
           if (peer.browser && control.data.type === 'terminal.input') web.touch(peer.browser);
           controlTerminal(peer, control.data);
           return;
         }
-        const historyControl = historyControlSchema.safeParse(value);
-        if (historyControl.success) {
+        const historyControl =
+          type === 'session.history.next' || type === 'session.history.cancel'
+            ? historyControlSchema.safeParse(value)
+            : undefined;
+        if (historyControl?.success) {
           if (historyControl.data.type === 'session.history.next')
             peer.history?.next(historyControl.data.requestId);
           else peer.history?.cancel(historyControl.data.requestId);
@@ -3290,7 +3378,10 @@ export function createProxyServer(options: ServerOptions) {
       updates?.stop();
       login?.process.cancel();
       const terminalCleanup = Promise.all(
-        [...terminals.values()].map((terminal) => terminal.process?.close()),
+        [...terminals.values()].map((terminal) => {
+          terminal.process?.detach();
+          return terminal.process?.close();
+        }),
       );
       for (const run of runs.values()) cancel(run, phrase('service:stopped.serviceStopped'));
       for (const seat of seats.values()) clearTimeout(seat.away);
@@ -3298,10 +3389,10 @@ export function createProxyServer(options: ServerOptions) {
       const forwardsClosed = forwardRequests?.close();
       compactions.clear();
       const cleanup = [
-        ...[...peers].map((peer) => peer.tunnel?.close()),
+        ...[...peers.values()].map((peer) => peer.tunnel?.close()),
         ...[...seats.values()].map((seat) => seat.door?.close()),
       ];
-      for (const peer of peers) peer.socket.terminate();
+      for (const peer of peers.values()) peer.socket.terminate();
       for (const open of fileConnections.values()) for (const socket of open) socket.terminate();
       files?.close();
       await Promise.all([...tasks]);
