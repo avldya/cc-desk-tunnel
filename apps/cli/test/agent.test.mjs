@@ -270,6 +270,27 @@ test('stream-json says text and reasoning as they arrive, not again when recorde
   ]);
 });
 
+test('stream-json clips a tool result after collapsing whitespace, including across the cut', () => {
+  const out = [];
+  const say = streamer({ out: (line) => out.push(JSON.parse(line).output) });
+  for (const output of [
+    undefined,
+    ' \t\n'.repeat(2000),
+    '字'.repeat(2000) + '\u00a0'.repeat(3000),
+    '字'.repeat(2000) + '\u00a0'.repeat(3000) + '尾',
+    '字'.repeat(1999) + '\r\n'.repeat(3000) + '尾',
+    '\ufeff'.repeat(5000) + '  后面\u2028还有内容\t',
+    '🙂'.repeat(1000) + '尾'.repeat(10000),
+    '  汉字\r\n🙂\t'.repeat(10000),
+  ]) {
+    say({ type: 'tool.result', output });
+    const line = String(output ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    assert.equal(out.pop(), line.length > 2000 ? `${line.slice(0, 2000)}…` : line);
+  }
+});
+
 test('a session is named by the start of its ID, once that tells it apart', () => {
   const sessions = [{ id: 'abc12345-0000' }, { id: 'abd12345-0000' }];
   assert.equal(findSession(sessions, 'ABC').id, 'abc12345-0000');

@@ -26,6 +26,8 @@ const MAX_SCOPE_RESPONSE = 4096;
 const RELOAD_PATH = '/_ccdt/hub/reload';
 const BYE_PATH = '/_ccdt/hub/bye';
 const AUTH_HEADER = 'x-ccdt-hub-auth';
+const STATE_DIGEST_HEADER = 'x-ccdt-hub-state-digest';
+const MIN_DIGEST_BYTES = 1024;
 const HUB_KEY_FILE = 'mcp-hub.key';
 const KEY_PATTERN = /^[a-f0-9]{64,}$/;
 const NONCE_PATTERN = /^[a-f0-9]{16,64}$/;
@@ -361,12 +363,23 @@ function diskSnapshot(base) {
   return { hasEnabled: offer.length > 0, offer, statuses };
 }
 
+// A revision alone misses diagnostics (e.g. stderr or translated errors). Compare the entire
+// redacted state, scoped to the current holder key, excluding the per-request proof.
+function stateDigest(secret, { v, rev, hasEnabled, offer, statuses }) {
+  return hmacHex(secret, `state:${JSON.stringify([v, rev, hasEnabled, offer, statuses])}`);
+}
+
 function sendJson(res, status, payload) {
   if (res.destroyed || res.writableEnded) return;
   const body = JSON.stringify(payload);
+  const bytes = Buffer.byteLength(body);
+  // Old borrowers get the same v2 body. Hashing tiny snapshots costs more than it saves.
+  if (bytes >= MIN_DIGEST_BYTES && Array.isArray(payload.statuses)) {
+    res.setHeader(STATE_DIGEST_HEADER, '1');
+  }
   res.writeHead(status, {
     'content-type': 'application/json',
-    'content-length': String(Buffer.byteLength(body)),
+    'content-length': String(bytes),
   });
   res.end(body);
 }
@@ -408,6 +421,7 @@ export class SharedMcpHub {
   #handshakeAuthRetries = 0;
   #clientId = randomUUID().slice(0, 12);
   #remoteRev = 0;
+  #remoteDigest = null;
   #cached;
   #pollReq = null;
   #pollRestartRequested = false;
@@ -662,6 +676,7 @@ export class SharedMcpHub {
       this.#borrowerSecret = null;
       this.#handshakeAuthRetries = 0;
       this.#remoteRev = 0;
+      this.#remoteDigest = null;
       this.#failoverPending = false;
       this.#startBorrowerPoll();
       return;
@@ -873,8 +888,14 @@ export class SharedMcpHub {
         const onClose = () => waiter.finish(0, undefined);
         const timer = setTimeout(() => {
           if (!this.#closed && this.#localHub && this.#holderSecret) {
+            const state = this.#buildStatePayload();
+            const digest = req.headers[STATE_DIGEST_HEADER];
+            const unchanged =
+              after === state.rev &&
+              typeof digest === 'string' &&
+              constantTimeHexEqual(digest, stateDigest(this.#holderSecret, state));
             waiter.finish(200, {
-              ...this.#buildStatePayload(),
+              ...(unchanged ? { v: state.v, rev: state.rev, unchanged: true } : state),
               proof: hmacHex(this.#holderSecret, `holder:${nonce}`),
             });
           } else {
@@ -1096,6 +1117,7 @@ export class SharedMcpHub {
     this.#failoverPending = true;
     this.#mode = 'starting';
     this.#remoteRev = 0;
+    this.#remoteDigest = null;
 
     if (this.#pollReq) {
       try {
@@ -1146,6 +1168,7 @@ export class SharedMcpHub {
     this.#borrowerSecret = secret;
 
     const nonce = randomBytes(16).toString('hex');
+    const digest = this.#remoteDigest;
     const query = new URLSearchParams({
       after: String(this.#remoteRev),
       eager: this.#localEager ? '1' : '0',
@@ -1171,7 +1194,10 @@ export class SharedMcpHub {
         socketPath: this.#endpointInfo.endpoint,
         path: `${STATE_PATH}?${query.toString()}`,
         method: 'GET',
-        headers: { [AUTH_HEADER]: hmacHex(secret, `borrower:${nonce}`) },
+        headers: {
+          [AUTH_HEADER]: hmacHex(secret, `borrower:${nonce}`),
+          ...(digest ? { [STATE_DIGEST_HEADER]: digest } : {}),
+        },
         agent: false,
       },
       (res) => {
@@ -1206,14 +1232,21 @@ export class SharedMcpHub {
             return;
           }
 
+          const unchanged =
+            digest !== null &&
+            this.#mode === 'borrower' &&
+            data?.unchanged === true &&
+            data.rev === this.#remoteRev &&
+            data.hasEnabled === undefined &&
+            data.offer === undefined &&
+            data.statuses === undefined;
           if (
             res.statusCode !== 200 ||
             !data ||
             typeof data !== 'object' ||
             data.v !== SHARED_HUB_VERSION ||
             !Number.isInteger(data.rev) ||
-            !Array.isArray(data.offer) ||
-            !Array.isArray(data.statuses)
+            (!unchanged && (!Array.isArray(data.offer) || !Array.isArray(data.statuses)))
           ) {
             const detail =
               data && typeof data === 'object' && 'v' in data
@@ -1235,27 +1268,29 @@ export class SharedMcpHub {
             return;
           }
 
-          const firstHandshake = this.#mode !== 'borrower';
-          const prevRev = this.#remoteRev;
-          const prevSerialized = JSON.stringify(this.#cached);
-          this.#mode = 'borrower';
-          this.#handshakeAuthRetries = 0;
-          this.#remoteRev = data.rev;
-          this.#cached = {
-            hasEnabled: !!data.hasEnabled,
-            offer: data.offer,
-            statuses: data.statuses,
-          };
-          if (firstHandshake) {
-            this.#flushPendingStreams();
-          }
-          if (
-            firstHandshake ||
-            prevRev === 0 ||
-            prevRev !== data.rev ||
-            JSON.stringify(this.#cached) !== prevSerialized
-          ) {
-            this.#emitChange();
+          if (!unchanged) {
+            const firstHandshake = this.#mode !== 'borrower';
+            const next = {
+              hasEnabled: !!data.hasEnabled,
+              offer: data.offer,
+              statuses: data.statuses,
+            };
+            const nextDigest =
+              res.headers[STATE_DIGEST_HEADER] === '1' ? stateDigest(secret, data) : null;
+            const changed =
+              firstHandshake ||
+              this.#remoteRev === 0 ||
+              this.#remoteRev !== data.rev ||
+              (digest && nextDigest
+                ? digest !== nextDigest
+                : JSON.stringify(next) !== JSON.stringify(this.#cached));
+            this.#mode = 'borrower';
+            this.#handshakeAuthRetries = 0;
+            this.#remoteRev = data.rev;
+            this.#remoteDigest = nextDigest;
+            this.#cached = next;
+            if (firstHandshake) this.#flushPendingStreams();
+            if (changed) this.#emitChange();
           }
 
           this.#pollRestartRequested = false;

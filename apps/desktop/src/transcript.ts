@@ -1,5 +1,7 @@
 import { wordsText } from '@cc-desk-tunnel/i18n';
-import type { PlanMode, SessionEvent, TurnStats } from '@cc-desk-tunnel/protocol';
+import { continues, isFragment } from '@cc-desk-tunnel/protocol';
+import type { Fragment, PlanMode, SessionEvent, TurnStats } from '@cc-desk-tunnel/protocol';
+import { shownEvents } from './historyEvents.ts';
 import type { T } from './i18n.ts';
 import { modeName } from './modes.ts';
 
@@ -74,6 +76,10 @@ export type TranscriptItem =
 
 // The items of a session's events, with what the service said in the language of `t`.
 export function transcript(events: SessionEvent[], t: T): TranscriptItem[] {
+  return collect(events, t).items;
+}
+
+function collect(events: SessionEvent[], t: T) {
   const items: TranscriptItem[] = [];
   const byId = new Map<string, TranscriptItem>();
   const byApproval = new Map<string, Extract<TranscriptItem, { kind: 'tool' }>>();
@@ -258,7 +264,7 @@ export function transcript(events: SessionEvent[], t: T): TranscriptItem[] {
         at,
       });
   }
-  return items;
+  return { items, byId };
 }
 
 type Tool = Extract<TranscriptItem, { kind: 'tool' }>;
@@ -310,16 +316,27 @@ export type Turn = {
 };
 
 export function conversation(events: SessionEvent[], t: T): Turn[] {
+  return group(events, transcript(events, t));
+}
+
+function group(events: SessionEvent[], items: TranscriptItem[]): Turn[] {
   // A run that goes on only for its background tasks has finished its turn; the turn a task starts reopens it.
   const ended = new Map<string, string>();
   const endedHow = new Map<string, string>();
   // Each time a run stopped working, finished or not: a question put in later ends the turn at the last of them.
   // A terminal that continues the session stops each time its CLI waits for the next prompt.
   const stops = new Map<string, string[]>();
-  const stop = (runId: string, at: string) => stops.set(runId, [...(stops.get(runId) ?? []), at]);
-  for (const { runId, createdAt, payload } of events)
+  const stop = (runId: string, at: string) => {
+    const times = stops.get(runId);
+    if (times) times.push(at);
+    else stops.set(runId, [at]);
+  };
+  // A report can be repeated or arrive after a later question. The last report for each message wins.
+  const reports = new Map<string, TurnStats>();
+  for (const { runId, createdAt, payload } of events) {
+    if (payload.type === 'turn.stats' && payload.messageId) reports.set(payload.messageId, payload);
     if (payload.type !== 'run.status') continue;
-    else if (payload.surface === 'terminal' && payload.activity === 'idle') stop(runId, createdAt);
+    if (payload.surface === 'terminal' && payload.activity === 'idle') stop(runId, createdAt);
     else if (
       ['completed', 'cancelled', 'failed'].includes(payload.status) ||
       payload.waiting === 'background'
@@ -331,6 +348,7 @@ export function conversation(events: SessionEvent[], t: T): Turn[] {
       ended.delete(runId);
       endedHow.delete(runId);
     }
+  }
   // How the run ended, when it did not finish.
   const outcome = (runId: string) => {
     const how = endedHow.get(runId);
@@ -344,7 +362,7 @@ export function conversation(events: SessionEvent[], t: T): Turn[] {
     turn.endedAt = turn.question?.terminal ? (seen.get(turn) ?? at) : at;
   };
   let runId = '';
-  for (const item of transcript(events, t)) {
+  for (const item of items) {
     let turn = turns.at(-1);
     // What the turn was told on stopping stays where it was said, and the work goes on under it.
     if (turn && item.kind === 'user' && item.continued) {
@@ -412,20 +430,18 @@ export function conversation(events: SessionEvent[], t: T): Turn[] {
     const idle = stops.get(runId)?.findLast((at) => at >= last.startedAt);
     if (idle) close(last, idle);
   }
-  // A page of history may start after the question a report belongs to. A turn taken up again is reported once
-  // for each of its messages, and each report may come several times: the last one counts.
-  const reports = new Map<string, TurnStats>();
-  for (const { payload } of events)
-    if (payload.type === 'turn.stats' && payload.messageId) reports.set(payload.messageId, payload);
   for (const turn of turns) {
-    const parts = [turn.question?.id ?? '', ...turn.continuations].flatMap((id) => {
-      const report = reports.get(id);
-      return report ? [report] : [];
-    });
-    if (parts.length) turn.stats = parts.length === 1 ? parts[0] : combined(parts);
-  }
-  // What the CLI said once the answer was given stays in view under it.
-  for (const turn of turns) {
+    // Only a turn taken up again can have multiple reports to combine. Its question may be on an earlier page.
+    const first = turn.question && reports.get(turn.question.id);
+    if (turn.continuations.length) {
+      const parts = first ? [first] : [];
+      for (const id of turn.continuations) {
+        const report = reports.get(id);
+        if (report) parts.push(report);
+      }
+      if (parts.length) turn.stats = parts.length === 1 ? parts[0] : combined(parts);
+    } else if (first) turn.stats = first;
+    // What the CLI said once the answer was given stays in view under it.
     if (!turn.endedAt) continue;
     let end = turn.steps.length;
     while (turn.steps[end - 1]?.kind === 'note') end--;
@@ -434,6 +450,80 @@ export function conversation(events: SessionEvent[], t: T): Turn[] {
     turn.answer = turn.steps.pop() as Text;
   }
   return turns;
+}
+
+// A reader belongs to one immutable recorded history and one language. Group the first fragment
+// with the whole history: a continuation can reach back across runs, and reports across turns.
+// Only a change to the same fragment's text can reuse that grouping.
+export function conversationReader(recorded: SessionEvent[], t: T) {
+  let previous: { event: SessionEvent; render: (text: string) => Turn[] } | undefined;
+  return (unfinished?: SessionEvent): Turn[] => {
+    if (!unfinished || !isFragment(unfinished.payload)) {
+      previous = undefined;
+      return conversation(shownEvents(recorded, unfinished), t);
+    }
+    const { payload } = unfinished;
+    const first = previous?.event;
+    if (
+      previous &&
+      first &&
+      first.sessionId === unfinished.sessionId &&
+      first.runId === unfinished.runId &&
+      first.createdAt === unfinished.createdAt &&
+      isFragment(first.payload) &&
+      continues(first.payload, payload) &&
+      // An empty thinking delta is omitted altogether.
+      (payload.type !== 'thinking.delta' || payload.text)
+    )
+      return previous.render(payload.text);
+
+    const events = shownEvents(recorded, unfinished);
+    const { items, byId } = collect(events, t);
+    const turns = group(events, items);
+    const render = streamingText(turns, byId, payload);
+    previous = render ? { event: unfinished, render } : undefined;
+    return turns;
+  };
+}
+
+// Text does not affect turn boundaries or times. Only replace the last visible step, and only
+// if it is the exact item the transcript indexed for this fragment. Older targets replay normally.
+function streamingText(turns: Turn[], byId: Map<string, TranscriptItem>, payload: Fragment) {
+  const turn = turns.at(-1);
+  const step = turn?.steps.at(-1);
+  const item = step?.kind === 'work' ? step.items.at(-1) : step;
+  if (!turn || !step || !item || byId.get(item.id) !== item) return;
+  let replace: (text: string) => Tool | Text;
+  const prefix = (value: string) => value.slice(0, value.length - payload.text.length);
+  if (
+    (payload.type === 'text.delta' && item.kind === 'assistant' && item.id === payload.messageId) ||
+    (payload.type === 'thinking.delta' &&
+      payload.text &&
+      item.kind === 'thinking' &&
+      item.id === `thinking-${payload.messageId}`)
+  ) {
+    const start = prefix(item.text);
+    replace = (text) => ({ ...item, text: start + text });
+  } else if (item.kind === 'tool' && 'toolId' in payload && item.id === payload.toolId) {
+    if (payload.type === 'tool.input.delta') {
+      const start = prefix(item.input);
+      replace = (text) => ({ ...item, input: start + text });
+    } else {
+      const start = prefix(item.liveOutput ?? '');
+      replace = (text) => ({ ...item, liveOutput: start + text });
+    }
+  } else return;
+  return (text: string) => {
+    const next = replace(text);
+    const updated = step.kind === 'work' ? { ...step, items: replaceLast(step.items, next) } : next;
+    return replaceLast(turns, { ...turn, steps: replaceLast(turn.steps, updated) });
+  };
+}
+
+function replaceLast<T>(items: T[], last: T) {
+  const copy = items.slice();
+  copy[copy.length - 1] = last;
+  return copy;
 }
 
 // The figures of the runs of one turn, as one. The averages are weighed by what they average over.

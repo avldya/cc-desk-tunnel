@@ -1124,19 +1124,16 @@ function startProcess(flags = [], start = null) {
 // The page's choices that are the computer's (see prefs.ts) and the list of connections, as last read. Every
 // connection's window looks at the files every two seconds and takes what another one wrote.
 const sharedKeys = ['prefs'];
-const snapshot = (key) =>
-  key === 'connections'
-    ? connections.list(base).map((entry) => ({ ...entry, label: connections.labelOf(base, entry) }))
-    : key === 'busy'
-      ? connections.busy(base, connectionId)
-      : connections.readShared(base, key);
+const snapshot = () => ({
+  ...Object.fromEntries(sharedKeys.map((key) => [key, connections.readShared(base, key)])),
+  ...connections.connectionSnapshot(base, connectionId),
+});
 const seen = Object.fromEntries(
-  [...sharedKeys, 'connections', 'busy'].map((key) => [key, JSON.stringify(snapshot(key))]),
+  Object.entries(snapshot()).map(([key, value]) => [key, JSON.stringify(value)]),
 );
 let renamed = () => {};
 function takeShared() {
-  for (const key of Object.keys(seen)) {
-    const value = snapshot(key);
+  for (const [key, value] of Object.entries(snapshot())) {
     const text = JSON.stringify(value);
     if (text === seen[key]) continue;
     seen[key] = text;
@@ -1161,7 +1158,7 @@ ipcMain.on('boot', (event) => {
     ? {
         connection: event.sender === mainWindow?.webContents ? connectionId : '',
         launcher: event.sender !== mainWindow?.webContents,
-        shared: Object.fromEntries(Object.keys(seen).map((key) => [key, snapshot(key)])),
+        shared: snapshot(),
         languages: systemLanguages(),
       }
     : null;

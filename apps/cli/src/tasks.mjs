@@ -8,10 +8,14 @@ import { t } from './i18n.mjs';
 // computer's execution channel is there for a run on it.
 
 const short = (id) => id.slice(0, 8);
+const oneLine = (text) => text.replace(/\s+/g, ' ').trim();
 const clip = (text, length = 200) => {
-  const line = String(text ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const source = String(text ?? '');
+  // A trimmed prefix stays a prefix after whitespace is collapsed in the rest. If it doesn't
+  // prove we need the ellipsis (even when exactly full), check the whole input.
+  const end = length * 2;
+  let line = oneLine(source.slice(0, end));
+  if (line.length <= length && source.length > end) line = oneLine(source);
   return line.length > length ? `${line.slice(0, length)}…` : line;
 };
 

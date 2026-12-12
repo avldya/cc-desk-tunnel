@@ -71,6 +71,39 @@ export function markQuietDeviceNoticesRead(
     : notices;
 }
 
+// ProxyClient replaces the directory on a session change. Fragments and progress publish other
+// state with the same directory, and need no run comparison. Each connection starts afresh.
+export function watchRuns(
+  client: ProxyClient,
+  changed: (session: Session, before: Session['activeRun']) => void,
+) {
+  let directory: Session[] | undefined;
+  let previous = new Map<string, Session['activeRun']>();
+  const inspect = () => {
+    const { sessions, status } = client.state;
+    if (status !== 'connected') {
+      directory = undefined;
+      previous.clear();
+      return;
+    }
+    if (sessions === directory) return;
+    const runs = new Map<string, Session['activeRun']>();
+    for (const session of sessions) {
+      const now = session.activeRun;
+      if (now) runs.set(session.id, now);
+      else runs.delete(session.id);
+      if (!directory) continue;
+      const before = previous.get(session.id) ?? null;
+      if (before !== now && now?.surface !== 'terminal' && before?.surface !== 'terminal')
+        changed(session, before);
+    }
+    previous = runs;
+    directory = sessions;
+  };
+  inspect();
+  return client.subscribe(inspect);
+}
+
 // Watches every session's run for the moments that need the user — it ended, or it waits for an answer — and
 // tells them: in the bell's list, and through the system's own notification when the window is not in front.
 // The session being read in a focused window says it already and raises neither, and what the list holds
@@ -173,36 +206,6 @@ export function useNotifications(client: ProxyClient, viewing: () => string | nu
   }, [client]);
 
   useEffect(() => {
-    let previous = new Map<string, Session['activeRun']>();
-    let known = false;
-    const inspect = () => {
-      const { sessions, status } = client.state;
-      if (status !== 'connected') {
-        known = false;
-        return;
-      }
-      const runs = new Map(sessions.map((session) => [session.id, session.activeRun]));
-      // The first directory after connecting is the starting point, not a change.
-      if (known)
-        for (const session of sessions) {
-          const before = previous.get(session.id);
-          const now = session.activeRun;
-          if (now?.surface === 'terminal' || before?.surface === 'terminal') continue;
-          if (now?.status === 'awaiting_approval' && before?.status !== 'awaiting_approval')
-            waiting(session);
-          // Claude's turn is over once only background tasks go on; their ending without another turn is no news.
-          if (now?.waiting === 'background' && before && before.waiting !== 'background')
-            push({
-              kind: 'done',
-              title: t('nav:notice.taskDone'),
-              body: session.title,
-              sessionId: session.id,
-            });
-          if (before && !now && before.waiting !== 'background') ended(session, before.id);
-        }
-      previous = runs;
-      known = true;
-    };
     // The run's last events are merged into the store a moment after the session itself changes.
     const later = (report: () => void) => setTimeout(report, 200);
     const waiting = (session: Session) => {
@@ -245,8 +248,20 @@ export function useNotifications(client: ProxyClient, viewing: () => string | nu
             sessionId: session.id,
           });
       });
-    inspect();
-    return client.subscribe(inspect);
+    return watchRuns(client, (session, before) => {
+      const now = session.activeRun;
+      if (now?.status === 'awaiting_approval' && before?.status !== 'awaiting_approval')
+        waiting(session);
+      // Claude's turn is over once only background tasks go on; their ending without another turn is no news.
+      if (now?.waiting === 'background' && before && before.waiting !== 'background')
+        push({
+          kind: 'done',
+          title: t('nav:notice.taskDone'),
+          body: session.title,
+          sessionId: session.id,
+        });
+      if (before && !now && before.waiting !== 'background') ended(session, before.id);
+    });
   }, [client, push]);
   // What a `ccdt` terminal's Claude does is seen by the service alone, which tells when it has said what it had to or
   // waits for a choice there, unless that terminal is in front of the user.

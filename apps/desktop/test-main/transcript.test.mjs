@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { conversation as convert } from '../src/transcript.ts';
+import { mapTurns } from '../src/transcriptView.ts';
 import { t } from '../src/i18n.ts';
 
 const conversation = (events) => convert(events, t);
@@ -16,6 +17,41 @@ const event = (runId, second, payload) => ({
 });
 const said = (runId, second, messageId, text) =>
   event(runId, second, { type: 'text.delta', messageId, text });
+
+test('only earlier turns of a still-running follow-up group are held open', () => {
+  const turns = [
+    { endedAt: at(1) },
+    { joined: true, endedAt: at(2) },
+    { endedAt: at(3) },
+    { endedAt: at(4) },
+    { joined: true, endedAt: at(5) },
+    { joined: true },
+  ];
+  const held = () =>
+    mapTurns(turns, (turn, index, open) => {
+      assert.equal(turn, turns[index]);
+      return open;
+    });
+  assert.deepEqual(held(), [false, false, false, true, true, false]);
+  turns.at(-1).endedAt = at(6);
+  assert.deepEqual(held(), [false, false, false, false, false, false]);
+});
+
+test('a long run of follow-ups is scanned just once', () => {
+  let reads = 0;
+  const turns = Array.from({ length: 1000 }, (_, index) => ({
+    get joined() {
+      reads++;
+      return index > 0;
+    },
+  }));
+  const held = mapTurns(turns, (turn, index, open) => open);
+  assert.deepEqual(
+    held,
+    turns.map((turn, index) => index < turns.length - 1),
+  );
+  assert.ok(reads <= turns.length);
+});
 
 test('an automatic compaction is one mark among the steps, with what came after it under it', () => {
   const turns = conversation([

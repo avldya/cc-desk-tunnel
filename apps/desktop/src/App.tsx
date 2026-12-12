@@ -42,19 +42,12 @@ import { GithubMark, openProject, project } from './project.tsx';
 import type {
   Device,
   Effort,
-  EventPayload,
   PermissionMode,
   Project,
   Session,
   SessionEvent,
 } from '@cc-desk-tunnel/protocol';
-import {
-  FORCED_UPGRADE_SINCE,
-  platformOf,
-  projectOf,
-  runWorking,
-  tasksOf,
-} from '@cc-desk-tunnel/protocol';
+import { FORCED_UPGRADE_SINCE, platformOf, projectOf, runWorking } from '@cc-desk-tunnel/protocol';
 import { browserSession, browserSocket, watchActivity } from './browser-api.ts';
 import { CertificateWarning } from './WebGate.tsx';
 import { hostCapabilities } from './host-capabilities.ts';
@@ -65,6 +58,7 @@ import { Trans } from 'react-i18next';
 import { say, useT } from './i18n.ts';
 import Composer from './Composer.tsx';
 import SessionBar from './SessionBar.tsx';
+import { sessionDetails } from './sessionDetails.ts';
 import { deviceName, isHere, thisDevice } from './device.ts';
 import { clientInstallers, updatePolicy } from './client-update-policy.ts';
 import { useClientUpgrade } from './client-upgrade.ts';
@@ -120,13 +114,8 @@ import type { MenuItem, MenuPosition } from './ui.tsx';
 const ReleaseNotes = lazy(() => import('./ReleaseNotes.tsx'));
 const HelpCenter = lazy(() => import('./HelpCenter.tsx'));
 
-// The newest event of a kind is the session's current native state.
-function latest<T extends EventPayload['type']>(events: SessionEvent[], type: T) {
-  return (events.findLast((event) => event.payload.type === type)?.payload ?? null) as Extract<
-    EventPayload,
-    { type: T }
-  > | null;
-}
+const emptyEvents: SessionEvent[] = [];
+
 // Which menu is open. Its items are built while rendering, so they follow the state as it changes.
 type OpenMenu = MenuPosition &
   (
@@ -479,24 +468,12 @@ export function App({
     (run) => !(selected && besideClosed[selected.id]?.includes(run.id)),
   );
   const beside = besideNew.length ? [...new Set(besideRuns.map((run) => `“${run.name}”`))] : [];
-  const recorded = selected ? state.events[selected.id] : undefined;
+  const recorded = (selected && state.events[selected.id]) ?? emptyEvents;
   const unfinished = selected ? state.live[selected.id] : undefined;
-  const events = useMemo(
-    () => (selected ? client.shown(selected.id) : []),
-    // What is shown changes with these two.
-    [selected?.id, recorded, unfinished],
-  );
   const history = selected ? state.history[selected.id] : undefined;
-  const nativeSession = latest(events, 'native.session');
-  // Each turn's report is a reason to ask for the session's figures again.
-  const turnReports = useMemo(
-    () => events.filter((event) => event.payload.type === 'turn.stats').length,
-    [events],
-  );
-  const capabilities = latest(events, 'native.capabilities') ?? state.capabilities;
-  const tasks = useMemo(() => tasksOf(events.map((event) => event.payload)), [events]);
-  const metrics = latest(events, 'native.metrics');
-  const canCompact = !!latest(events, 'native.context')?.persisted;
+  const details = useMemo(() => sessionDetails(recorded), [recorded]);
+  const { nativeSession, turnReports, tasks, metrics, canCompact, lastStatus } = details;
+  const capabilities = details.capabilities ?? state.capabilities;
   // A chat run holds the CLI's state while it goes; a terminal holds only its own session.
   const anyChat = state.sessions.some(
     (session) => session.activeRun && session.activeRun.surface !== 'terminal',
@@ -519,9 +496,6 @@ export function App({
     refreshing;
   const draft = selected ? (drafts[selected.id] ?? '') : '';
   // The last turn of the session did not reach its end: it can be taken up again from the message box.
-  const lastStatus = selected
-    ? state.events[selected.id]?.findLast((event) => event.payload.type === 'run.status')?.payload
-    : undefined;
   const stopped =
     !!selected &&
     !selected.activeRun &&
@@ -2218,7 +2192,8 @@ export function App({
               findRequest={findRequest}
               session={selected}
               here={!!selected && onThis(selected)}
-              events={events}
+              events={recorded}
+              unfinished={unfinished}
               history={history}
               connected={connected}
               native={nativeMode}
@@ -2420,7 +2395,7 @@ export function App({
             )}
             {nativeMode && selected && !selected.activeRun && (!away || remote) && (
               <IdleReminder
-                events={events}
+                events={recorded}
                 settings={state.compaction}
                 canCompact={canCompact && !controlsDisabled}
                 compact={() => {

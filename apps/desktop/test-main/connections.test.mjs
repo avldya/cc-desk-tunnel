@@ -139,6 +139,55 @@ test('a connection is removed with its profile, unless its window is open', (con
   assert.throws(() => connections.remove(base, id), told(/不存在/));
 });
 
+test('a shared snapshot checks each peer on every poll and pairs its runs with the checked PID', (t) => {
+  const base = profile(t);
+  const self = signedIn(base, 'wss://self/ws');
+  const peer = signedIn(base, 'wss://peer/ws', { token: 'private' });
+  const run = { id: 's1', folder: '/work' };
+  connections.mark(base, self, true, [run]);
+  connections.mark(base, peer, true, [run, { id: 2, folder: '/bad' }]);
+
+  let alive = true;
+  const check = t.mock.method(process, 'kill', () => {
+    if (!alive) throw new Error('ESRCH');
+    return true;
+  });
+  const poll = () => connections.connectionSnapshot(base, self);
+  assert.deepEqual(poll(), {
+    connections: [
+      { id: self, name: '', label: 'self/ws' },
+      { id: peer, name: '', label: 'peer/ws' },
+    ],
+    busy: [{ name: 'peer/ws', runs: [run] }],
+  });
+  alive = false;
+  assert.deepEqual(poll().busy, []);
+  assert.deepEqual(
+    check.mock.calls.map((call) => call.arguments),
+    [
+      [process.pid, 0],
+      [process.pid, 0],
+    ],
+  );
+
+  alive = true;
+  const instance = join(connections.directory(base, peer), 'instance.json');
+  writeFileSync(instance, '{');
+  assert.deepEqual(poll().busy, []);
+  connections.writeSettings(base, peer, { login: { url: 'wss://next/ws' } });
+  connections.mark(base, peer, true, [run]);
+  // Another window replaces the file just as we finish checking the PID.
+  check.mock.mockImplementationOnce(() => {
+    connections.mark(base, peer, true, [{ ...run, id: 's2' }]);
+    return true;
+  });
+  assert.deepEqual(poll().busy, [{ name: 'next/ws', runs: [run] }]);
+  connections.rename(base, peer, 'renamed');
+  assert.deepEqual(poll().busy, [{ name: 'renamed', runs: [{ ...run, id: 's2' }] }]);
+  connections.mark(base, peer, false);
+  assert.deepEqual(poll().busy, []);
+});
+
 test('what sign-in windows, unfinished connections and connections gone leave goes, once their windows have', (context) => {
   const base = profile(context);
   // The sign-in windows of 0.3.16 had profiles of their own.

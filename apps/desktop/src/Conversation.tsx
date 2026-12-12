@@ -45,9 +45,9 @@ import type { Clock } from './RunStatus.tsx';
 import QuestionCard, { questionsOf } from './QuestionCard.tsx';
 import PlanCard, { feedbackOf } from './PlanCard.tsx';
 import type { PlanOutcome } from './PlanCard.tsx';
-import { conversation, isPlan, planOf } from './transcript.ts';
+import { conversationReader, isPlan, planOf } from './transcript.ts';
 import { usePrefs } from './prefs.ts';
-import { firstLine } from './transcriptView.ts';
+import { firstLine, mapTurns } from './transcriptView.ts';
 import type { Compact, Notice, TranscriptItem, Turn, Work } from './transcript.ts';
 import { CopyButton, copyText } from './copy.tsx';
 import { messageTime } from './messageTime.ts';
@@ -706,14 +706,6 @@ function NoticeLine({ item }: { item: Notice }) {
 const spent = (t: T, turn: Turn) =>
   duration(t, turn.startedAt, Date.parse(turn.endedAt!) - turn.pausedMs);
 
-// A question put in while the run goes on closes the turn before it, but the run has not finished: that turn and the
-// ones joined to it stay as they were until it has.
-function heldOpen(turns: Turn[], index: number) {
-  let last = index;
-  while (turns[last + 1]?.joined) last++;
-  return last > index && !turns[last].endedAt;
-}
-
 // Claude's plan in its place in the turn. One whose input carries no plan is shown as any other call.
 function PlanStep({ tool, live, folded }: { tool: Tool; live: Live; folded?: boolean }) {
   const found = planOf(tool.input);
@@ -866,6 +858,7 @@ function TurnView({
 export default function Conversation({
   session,
   events,
+  unfinished,
   history,
   connected,
   native,
@@ -893,6 +886,7 @@ export default function Conversation({
   // This window can open the files of the session's project: a desktop on the computer they are on.
   here: boolean;
   events: SessionEvent[];
+  unfinished?: SessionEvent;
   history: HistoryState | undefined;
   connected: boolean;
   native: boolean;
@@ -929,7 +923,8 @@ export default function Conversation({
   openInFiles?: (path: string, here: boolean) => void;
 }) {
   const t = useT();
-  const turns = useMemo(() => conversation(events, t), [events, t]);
+  const read = useMemo(() => conversationReader(events, t), [events, t]);
+  const turns = useMemo(() => read(unfinished), [read, unfinished]);
   const shownSession = useRef(session?.id);
   shownSession.current = session?.id;
   // A compaction under way counts its time in its own line, as a tool does.
@@ -1168,7 +1163,7 @@ export default function Conversation({
     if (follow.current && !findOpen) toEnd();
     else if (!follow.current && !findOpen && scroll.current && fromEnd(scroll.current) >= 40)
       setAway(true);
-  }, [events, history?.loadingEarlier, session?.id]);
+  }, [events, unfinished, history?.loadingEarlier, session?.id]);
   // Heights keep changing after that scroll with nothing new said: a reply's Markdown drawn late, messages the page
   // had only estimated until they came into view (`content-visibility`), a resized window. While following, the
   // view keeps to the end through them.
@@ -1448,14 +1443,14 @@ export default function Conversation({
               </div>
             )}
             <LinkPlace.Provider value={place}>
-              {turns.map((turn, index) => (
+              {mapTurns(turns, (turn, index, held) => (
                 <TurnView
                   key={turn.id}
                   turn={turn}
                   native={native}
                   live={live}
                   latest={index === turns.length - 1}
-                  held={heldOpen(turns, index)}
+                  held={held}
                 />
               ))}
             </LinkPlace.Provider>
@@ -1539,7 +1534,7 @@ export default function Conversation({
                   tool={toolAtWork}
                   since={Math.max(
                     clock.activityAt(session.id),
-                    Date.parse(events.at(-1)?.createdAt ?? '') || 0,
+                    Date.parse(unfinished?.createdAt ?? events.at(-1)?.createdAt ?? '') || 0,
                   )}
                   clock={clock}
                   connected={connected}

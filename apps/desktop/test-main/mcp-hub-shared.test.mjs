@@ -17,6 +17,7 @@ import {
 } from '@modelcontextprotocol/client';
 import { WebSocket, WebSocketServer, createWebSocketStream } from 'ws';
 import { saveMcpServer, setMcpServerEnabled, setMcpServerOpen } from '../electron/mcp-config.mjs';
+import { createSharedMcpHub } from '../electron/mcp-hub-shared.mjs';
 import {
   SHARED_HUB_VERSION,
   acquireMcpHub,
@@ -579,6 +580,79 @@ test('borrower subscribe tracks holder config edits, supports reload(), and aggr
         .some((evt) => evt.offer.some((item) => item.name === 'synced' && item.state === 'ready')),
     'borrower subscribe notification after borrower-initiated reload',
   );
+});
+
+test('idle polls negotiate compact replies and still pick up diagnostics without a revision bump', async (t) => {
+  const base = makeDir(t);
+  const header = 'x-ccdt-hub-state-digest';
+  const server = { name: 'test', transport: 'stdio', state: 'ready' };
+  const config = { type: 'stdio', command: 'node', env: { TOKEN: 'secret' } };
+  let stderr = ['a'.repeat(2000)];
+  const options = {
+    pollTimeoutMs: 25,
+    createHub: () => ({
+      hasEnabled: () => true,
+      getOffer: () => [server],
+      getStatuses: () => [{ ...server, config, enabled: true, stderr }],
+      subscribe: () => () => {},
+      setEager() {},
+      close() {},
+    }),
+  };
+  const holder = createSharedMcpHub(base, options);
+  t.after(() => holder.close());
+  await waitUntil(() => holder.role === 'holder', 'test holder');
+
+  // Initially hide the new response header, simulating an older v2 holder. Record both
+  // sides of the real pipe exchange without replacing either peer's auth or polling logic.
+  let legacy = true;
+  const polls = [];
+  const request = http.request;
+  t.mock.method(http, 'request', (opts, callback) => {
+    if (opts.socketPath !== holder.endpoint || opts.method !== 'GET')
+      return request(opts, callback);
+    return request(opts, (res) => {
+      if (legacy) delete res.headers[header];
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        polls.push({ sent: opts.headers[header], body });
+      });
+      callback(res);
+    });
+  });
+  const borrower = createSharedMcpHub(base, options);
+  t.after(() => borrower.close());
+  let changes = 0;
+  borrower.subscribe(() => changes++);
+  await waitUntil(() => polls.length >= 2, 'legacy full polls');
+  for (const { sent, body } of polls) {
+    assert.equal(sent, undefined);
+    assert.equal(body.statuses[0].config.env.TOKEN, '***');
+    assert.deepEqual(body.statuses[0].stderr, stderr);
+  }
+  legacy = false;
+  const compact = await waitUntil(() => polls.find((p) => p.body.unchanged), 'compact poll');
+  assert.match(compact.sent, /^[a-f0-9]{64}$/);
+  assert.equal(compact.body.statuses, undefined);
+  assert.equal(compact.body.offer, undefined);
+  assert.equal(compact.body.rev, polls[0].body.rev);
+  assert.notEqual(compact.body.proof, polls[0].body.proof);
+  assert.equal(borrower.role, 'borrower');
+  assert.equal(changes, 1);
+
+  stderr = ['b'.repeat(2000)];
+  await waitUntil(() => changes === 2, 'a diagnostic-only update');
+  assert.deepEqual(borrower.getStatuses()[0].stderr, stderr);
+  assert.equal(polls.at(-1).body.rev, compact.body.rev);
+  stderr = [];
+  await waitUntil(() => changes === 3, 'a small update');
+  const count = polls.length;
+  await waitUntil(() => polls.length > count, 'small snapshots resume full polling');
+  assert.equal(polls.at(-1).sent, undefined);
+  assert.deepEqual(polls.at(-1).body.statuses[0].stderr, []);
+  assert.equal(changes, 3);
 });
 
 test('unrecognized shared hub protocol version or incompatible HTTP server falls back to in-process hub', async (t) => {

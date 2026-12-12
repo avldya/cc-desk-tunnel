@@ -137,14 +137,16 @@ function labelOf(base, entry) {
 // Each process writes its ID into its profile while it runs. An ID the system gave to another program since
 // only makes a connection look open, which costs the user a second try.
 const instanceFile = (folder) => path.join(folder, 'instance.json');
-function alive(folder) {
+function liveInstance(folder) {
   try {
-    process.kill(JSON.parse(readFileSync(instanceFile(folder), 'utf8')).pid, 0);
-    return true;
+    const instance = JSON.parse(readFileSync(instanceFile(folder), 'utf8'));
+    process.kill(instance.pid, 0);
+    return instance;
   } catch {
-    return false;
+    return null;
   }
 }
+const alive = (folder) => liveInstance(folder) !== null;
 const running = (base, id) => alive(directory(base, id));
 // Picks one deterministic leader among open desktop connection processes sharing `<base>` (the
 // lowest-ID running connection), independent of which process—or headless `ccdt online`—currently
@@ -278,19 +280,25 @@ function owner(base, url) {
 }
 
 // What the other connections have running now, for a window to warn of two sessions in one folder.
-function busy(base, except) {
-  return list(base)
-    .filter((entry) => entry.id !== except && running(base, entry.id))
-    .map((entry) => {
-      const runs = readJson(instanceFile(directory(base, entry.id)))?.runs;
-      return {
-        name: labelOf(base, entry),
-        runs: (Array.isArray(runs) ? runs : []).filter(
-          (run) => typeof run?.id === 'string' && typeof run?.folder === 'string',
-        ),
-      };
-    })
-    .filter((entry) => entry.runs.length);
+function busy(base, except, entries = list(base)) {
+  const result = [];
+  for (const entry of entries) {
+    if (entry.id === except) continue;
+    // Use the runs from the very file whose PID we checked, even if it was replaced since.
+    const runs = liveInstance(directory(base, entry.id))?.runs;
+    if (!Array.isArray(runs)) continue;
+    const valid = runs.filter(
+      (run) => typeof run?.id === 'string' && typeof run?.folder === 'string',
+    );
+    if (valid.length) result.push({ name: entry.label ?? labelOf(base, entry), runs: valid });
+  }
+  return result;
+}
+
+// A poll (or a window boot) reads each label once. Nothing is cached across polls, including PIDs.
+function connectionSnapshot(base, except) {
+  const connections = list(base).map((entry) => ({ ...entry, label: labelOf(base, entry) }));
+  return { connections, busy: busy(base, except, connections) };
 }
 // Removing a connection removes what it kept on this computer: its sign-in, drafts, scheduled tasks and log.
 // Sessions are the service's and stay there.
@@ -524,6 +532,7 @@ module.exports = {
   busy,
   carrying,
   ccdtConfigDir,
+  connectionSnapshot,
   create,
   directory,
   find,
