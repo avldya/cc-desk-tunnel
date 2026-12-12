@@ -20,7 +20,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zhOf } from './fixtures/zh.ts';
 
-function fixture(screen?: { detached: () => void }, status?: (activity: TerminalActivity) => void) {
+function fixture(
+  screen?: { detached: () => void },
+  status?: (activity: TerminalActivity) => void,
+  sent?: () => void,
+) {
   let onData!: (text: string) => void, onExit!: (event: { exitCode: number }) => void;
   let paused = 0,
     resumed = 0,
@@ -59,7 +63,10 @@ function fixture(screen?: { detached: () => void }, status?: (activity: Terminal
     'claude',
     [],
     { cwd: '.', cols: 80, rows: 24, env: {}, ...(screen ? { screen } : {}), status },
-    (text, bytes) => output.push({ text, bytes }),
+    (text, bytes) => {
+      output.push({ text, bytes });
+      sent?.();
+    },
     () => {},
     spawn,
   );
@@ -69,6 +76,7 @@ function fixture(screen?: { detached: () => void }, status?: (activity: Terminal
     input,
     sizes,
     data: (text: string) => onData(text),
+    exit: () => onExit({ exitCode: 0 }),
     counts: () => ({ paused, resumed, killed }),
   };
 }
@@ -86,17 +94,75 @@ test('only the latest still-attached screen may publish its snapshot', async () 
   await f.terminal.close();
 });
 
+test('live output during a screen capture appears once, and exit cancels an unfinished capture', async () => {
+  const f = fixture({ detached() {} });
+  f.terminal.detach();
+  f.data('before');
+  const attach = f.terminal.attach(80, 24);
+  f.data('after\x1b[>1u');
+  await attach;
+  const shown = f.output.map(({ text }) => text).join('');
+  assert.ok(shown.endsWith('beforeafter\x1b[>1u'));
+  f.output.length = 0;
+  const interrupted = f.terminal.attach(80, 24);
+  f.exit();
+  await Promise.all([interrupted, f.terminal.closed]);
+  assert.deepEqual(f.output, []);
+});
+
+test('a restored screen larger than the window precedes every following write', async () => {
+  const f = fixture({ detached() {} });
+  f.terminal.detach();
+  f.terminal.resize(400, 24);
+  const screen = 'X'.repeat(300000);
+  f.data(screen);
+  await f.terminal.attach(400, 24);
+  assert.equal(f.terminal.paused, true);
+  const outstanding = f.terminal.outstanding;
+  f.terminal.acknowledge(outstanding + 1);
+  assert.equal(f.terminal.outstanding, outstanding);
+  f.data('live');
+  while (f.terminal.outstanding) {
+    assert.ok(f.terminal.outstanding <= 128 * 1024);
+    f.terminal.acknowledge(f.terminal.outstanding);
+  }
+  const shown = f.output.map(({ text }) => text).join('');
+  assert.ok(shown.endsWith(screen + 'live'));
+  assert.deepEqual(f.counts(), { paused: 1, resumed: 1, killed: 0 });
+  await f.terminal.close();
+});
+
+test('detaching while forwarding a frame stops that window immediately', async () => {
+  const f = fixture(undefined, undefined, () => f.terminal.detach());
+  f.data('x'.repeat(256 * 1024));
+  assert.equal(f.output.length, 1);
+  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.terminal.paused, false);
+  await f.terminal.close();
+});
+
 test('native terminal forwards exact UTF-8 data with bounded frames and pauses until rendering is acknowledged', async () => {
   const f = fixture();
-  const text = '中文🙂'.repeat(20000);
+  const text = 'a' + '中文🙂'.repeat(200000);
   f.data(text);
-  assert.equal(f.output.map((frame) => frame.text).join(''), text);
-  assert.ok(
-    f.output.every((frame) => frame.bytes === Buffer.byteLength(frame.text) && frame.bytes < 65536),
-  );
+  assert.ok(f.terminal.outstanding <= 128 * 1024);
   assert.equal(f.counts().paused, 1);
   assert.throws(() => f.terminal.acknowledge(f.terminal.outstanding + 1), /Invalid/);
-  f.terminal.acknowledge(f.terminal.outstanding);
+  for (let i = 0; i < f.output.length; i++) {
+    assert.ok(f.terminal.outstanding <= 128 * 1024);
+    f.terminal.acknowledge(f.output[i].bytes);
+  }
+  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.output.map((frame) => frame.text).join(''), text);
+  assert.ok(
+    f.output.every(
+      (frame) =>
+        frame.bytes === Buffer.byteLength(frame.text) &&
+        frame.bytes < 65536 &&
+        Buffer.from(frame.text).toString() === frame.text,
+    ),
+  );
+  assert.equal(f.counts().paused, 1);
   assert.equal(f.counts().resumed, 1);
   f.terminal.write('/config\r');
   f.terminal.resize(80, 24);
@@ -108,6 +174,95 @@ test('native terminal forwards exact UTF-8 data with bounded frames and pauses u
   f.data('late');
   assert.equal(f.counts().killed, 1);
   assert.equal(f.output.map((frame) => frame.text).join(''), text);
+});
+
+test('a final PTY read drains in order before exit, including data already on its way at pause', async () => {
+  const f = fixture();
+  const burst = 'a'.repeat(384 * 1024);
+  f.data(burst);
+  f.data('尾帧');
+  f.exit();
+  let closed = false;
+  void f.terminal.closed.then(() => (closed = true));
+  await delay(0);
+  assert.equal(closed, false);
+  while (f.terminal.outstanding) {
+    assert.ok(f.terminal.outstanding <= 128 * 1024);
+    f.terminal.acknowledge(f.terminal.outstanding);
+  }
+  await f.terminal.closed;
+  assert.equal(f.output.map(({ text }) => text).join(''), burst + '尾帧');
+  assert.equal(f.counts().resumed, 0);
+});
+
+test('close drains for a connected reader but detach releases an exited or closing terminal immediately', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const burst = 'x'.repeat(256 * 1024);
+  const connected = fixture();
+  connected.data(burst);
+  const closing = connected.terminal.close();
+  await Promise.resolve();
+  connected.terminal.acknowledge(connected.terminal.outstanding);
+  await closing;
+  assert.equal(connected.output.map(({ text }) => text).join(''), burst);
+  for (const afterExit of [true, false]) {
+    const f = fixture();
+    f.data(burst);
+    const ended = f.terminal.close();
+    if (afterExit) await Promise.resolve();
+    f.terminal.detach();
+    await ended;
+    assert.equal(f.terminal.outstanding, 0);
+    assert.equal(f.counts().killed, 1);
+  }
+  t.mock.timers.tick(30001);
+});
+
+test('silence also ends a terminal without a screen and releases a final unclaimed window', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const exited of [true, false]) {
+    const f = fixture();
+    f.data('x'.repeat(256 * 1024));
+    if (exited) f.exit();
+    t.mock.timers.tick(30001);
+    await f.terminal.closed;
+    assert.equal(f.counts().killed, exited ? 0 : 1);
+    assert.equal(f.terminal.outstanding, 0);
+  }
+});
+
+test('a reader missing the tail of an exited terminal is told it stalled', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let stalled = 0;
+  const f = fixture({ detached: () => stalled++ });
+  f.data('x'.repeat(256 * 1024));
+  f.exit();
+  t.mock.timers.tick(30_001);
+  await f.terminal.closed;
+  assert.equal(stalled, 1);
+  assert.equal(f.terminal.outstanding, 0);
+});
+
+test('a paused terminal waits for silence, releases stalled output and restores the current screen', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let detached = 0;
+  const f = fixture({ detached: () => detached++ });
+  f.data('x'.repeat(200000) + '最后一屏');
+  t.mock.timers.tick(20000);
+  f.terminal.acknowledge(f.output[0].bytes);
+  t.mock.timers.tick(20000);
+  assert.equal(detached, 0);
+  t.mock.timers.tick(10001);
+  assert.equal(detached, 1);
+  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.counts().resumed, 1);
+  f.output.length = 0;
+  const attach = f.terminal.attach(80, 24);
+  t.mock.timers.tick(1);
+  await attach;
+  const shown = f.output.map(({ text }) => text).join('');
+  assert.ok(shown.includes('最后一屏'));
+  await f.terminal.close();
 });
 
 // As CLI 2.1.321 reports itself through OSC 7501 once its question is answered: idle at start, working on a prompt,
@@ -169,8 +324,9 @@ test('a terminal that keeps running shows its current screen and title to a clie
   await delay(20);
   assert.equal(f.output.at(-1)!.text, '之后，再之后');
   // Acknowledgments of what was sent before an attach may still come; they do not fail the terminal.
+  const outstanding = f.terminal.outstanding;
   f.terminal.acknowledge(10 ** 6);
-  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.terminal.outstanding, outstanding);
   assert.equal(detached, 0);
   await f.terminal.close();
 });

@@ -13,7 +13,20 @@ import {
   writeDevices,
 } from '../src/tunnel.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { connect, createServer } from 'node:net';
@@ -270,6 +283,96 @@ test('a session reaches its device by ssh, scp and sftp of its own, and every ot
     assert.match(result.stderr, new RegExp(`^${host} is not online now: .* Run devices `));
   }
 });
+test('device files change independently and only when their final bytes change', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'ccdt-devices-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const hosts = join(directory, 'devices', 'hosts');
+  const list = join(directory, 'devices', 'list');
+  const inode = (file: string) => statSync(file, { bigint: true }).ino;
+  let port = 32001;
+  const forwards: { id: string; port: number }[] = [];
+  const device = {
+    id: randomUUID(),
+    name: 'Work\tPC',
+    platform: 'win32' as const,
+    ready: true,
+    door: {
+      hosts: (name: string) => ({ config: `Host ${name}\n  Port ${port}\n`, shells: ['pwsh'] }),
+      forwards: () => forwards,
+    } as unknown as Door,
+  };
+  const publish = () => writeDevices(directory, [device]);
+  publish();
+  const initial = [inode(hosts), inode(list)];
+  device.name = 'Work PC'; // Same host name and same printable name.
+  for (let i = 0; i < 100; i++) {
+    publish();
+    assert.deepEqual([inode(hosts), inode(list)], initial);
+  }
+  device.ready = false;
+  publish();
+  assert.equal(inode(hosts), initial[0]);
+  assert.notEqual(inode(list), initial[1]);
+  assert.match(readFileSync(list, 'utf8'), /\taway\t/);
+  forwards.push({ id: 'web', port: 8080 });
+  publish();
+  assert.equal(inode(hosts), initial[0]);
+  assert.match(readFileSync(list, 'utf8'), /\t8080:web\n$/);
+  const forwarded = inode(list);
+  port++;
+  publish();
+  assert.notEqual(inode(hosts), initial[0]);
+  assert.equal(inode(list), forwarded);
+  assert.match(readFileSync(hosts, 'utf8'), /Port 32002/);
+  const expected = readFileSync(hosts);
+  writeFileSync(hosts, Buffer.alloc(expected.length, 0x80));
+  publish();
+  assert.deepEqual(readFileSync(hosts), expected);
+  assert.equal(inode(list), forwarded);
+  writeDevices(directory, []);
+  assert.equal(readFileSync(hosts, 'utf8'), '');
+  assert.equal(readFileSync(list, 'utf8'), '');
+});
+
+test('device files are repaired on disk and a failed replacement is retried on the next update', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'ccdt-repair-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const devices = join(directory, 'devices');
+  const hosts = join(devices, 'hosts');
+  const list = join(devices, 'list');
+  const publish = () => writeDevices(directory, []);
+  publish();
+  const original = statSync(hosts, { bigint: true }).ino;
+  rmSync(list);
+  publish();
+  assert.equal(readFileSync(list, 'utf8'), '');
+  assert.equal(statSync(hosts, { bigint: true }).ino, original);
+  writeFileSync(hosts, 'stale');
+  rmSync(list);
+  mkdirSync(list);
+  assert.throws(publish);
+  assert.equal(readFileSync(hosts, 'utf8'), '');
+  const repaired = statSync(hosts, { bigint: true }).ino;
+  assert.deepEqual(readdirSync(devices).sort(), ['hosts', 'list']);
+  rmSync(list, { recursive: true });
+  publish();
+  assert.equal(statSync(hosts, { bigint: true }).ino, repaired);
+  assert.equal(readFileSync(list, 'utf8'), '');
+  // A link to matching content is not a private copy.
+  rmSync(list);
+  linkSync(hosts, list);
+  publish();
+  assert.equal(statSync(hosts).nlink, 1);
+  assert.equal(statSync(list).nlink, 1);
+  if (process.platform === 'win32') return;
+  chmodSync(hosts, 0o644);
+  rmSync(list);
+  symlinkSync(hosts, list);
+  publish();
+  assert.ok(lstatSync(list).isFile());
+  for (const file of [hosts, list]) assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
 test("the user's computers online are hosts of every session, each by a name of its own", (t) => {
   // A name gives the host name; a name with nothing to give, one taken already, or one a shell would end, the
   // start of the computer's ID.
@@ -534,6 +637,36 @@ test('a reset either way is a reset, and a target the device does not take reset
   (await carrier.next()).stream.respond({ ':status': 404 }, { endStream: true });
   assert.equal(await thirdReset, 'ECONNRESET');
 });
+test(
+  'a blocked carrier write permits reads and a late write failure still cuts the carrier',
+  { timeout: 10_000 },
+  async (t) => {
+    const device = await harness(t);
+    const carrier = await device.carrier();
+    const ssh = device.ssh();
+    const target = accept((await carrier.next()).stream);
+    ssh.write('start');
+    await once(target, 'data');
+
+    // Hold the real ws stream's next write callback. Its write queue must apply backpressure
+    // without suspending unrelated inbound data, even when both peers use pre-24.22 Node.
+    const blocked = new Promise<(error: Error) => void>((resolve) => {
+      t.mock.method(carrier.service, 'send', (_data: Buffer, done: (error: Error) => void) => {
+        resolve(done);
+      });
+    });
+    const disconnected = closed(ssh);
+    const dropped = once(carrier.socket, 'close');
+    ssh.write(Buffer.alloc(16 << 20));
+    const fail = await blocked;
+    const incoming = once(ssh, 'data');
+    target.write('reply');
+    assert.equal((await incoming)[0].toString(), 'reply');
+    fail(new Error('simulated send failure'));
+    await Promise.all([disconnected, dropped]);
+  },
+);
+
 test('a carrier cut without a goodbye resets its connections; a new one carries the next, and replaces an old', async (t) => {
   const device = await harness(t);
   const first = await device.carrier();

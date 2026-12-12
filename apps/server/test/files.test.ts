@@ -263,8 +263,11 @@ test(
 // ssh2 1.17 cannot read about one in 256 of the Ed25519 keys it makes, and a file service started with one such
 // would refuse every panel until a restart.
 test('the file service starts with a host key ssh2 can read, every time', () => {
-  for (let made = 0; made < 2000; made++)
-    assert.ok(!(ssh2.utils.parseKey(hostKey()) instanceof Error));
+  for (let made = 0; made < 2000; made++) {
+    const key = hostKey();
+    assert.equal(key.isPrivateKey(), true);
+    assert.equal(ssh2.utils.parseKey(key), key);
+  }
 });
 
 test('the service SFTP server is confined by an isolated Python, kept from the service configuration too', async (t) => {

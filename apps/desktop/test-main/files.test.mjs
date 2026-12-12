@@ -12,6 +12,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex, PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import ssh2 from 'ssh2';
+import { FILES_TARGET_ENV } from '@cc-desk-tunnel/protocol';
 import { createFiles } from '../electron/files.mjs';
 import { FileService, sftpPath } from '../../server/src/files.ts';
 import { failureText } from '../electron/words.mjs';
@@ -80,6 +82,195 @@ async function fixture(t) {
   mkdirSync(remote, { recursive: true });
   return { files, local, remote, at: (file) => sftpPath(file), opened: () => opened };
 }
+
+// Observe real requests without changing the SSH server, route or transfer implementation.
+function observeSftp(t, opened) {
+  const { sftp } = ssh2.Client.prototype;
+  t.mock.method(ssh2.Client.prototype, 'sftp', function (env, callback) {
+    return sftp.call(this, env, (error, channel) => {
+      if (channel) opened(channel, env[FILES_TARGET_ENV]);
+      callback(error, channel);
+    });
+  });
+}
+
+test(
+  'an interrupted SSH handshake releases all waiters and only a new request dials again',
+  {
+    timeout: 5000,
+  },
+  async (t) => {
+    let calls = 0;
+    const files = createFiles({
+      open: () => {
+        calls++;
+        let greeted = false;
+        return new Duplex({
+          read() {},
+          write(_chunk, _encoding, done) {
+            // Once ssh2 has seen a valid greeting, loss of the socket can produce close without error.
+            if (!greeted) {
+              greeted = true;
+              this.push('SSH-2.0-OpenSSH_9.0\r\n');
+              setImmediate(() => this.destroy());
+            }
+            done();
+          },
+        });
+      },
+    });
+    t.after(() => files.close());
+    const closed = (error) => error.phrase?.key === 'desktop:files.closed';
+    await Promise.all([
+      assert.rejects(files.home('server'), closed),
+      assert.rejects(files.home('other'), closed),
+    ]);
+    assert.equal(calls, 1);
+    await assert.rejects(files.home('server'), closed);
+    assert.equal(calls, 2);
+    files.close();
+    await assert.rejects(files.home('server'), closed);
+    assert.equal(calls, 2);
+  },
+);
+
+test(
+  'closing the file panel during SSH setup ends the pending connection',
+  { timeout: 5000 },
+  async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const stream = Duplex.from({ readable: input, writable: output });
+    const files = createFiles({ open: () => stream });
+    output.once('data', () => files.close());
+    await assert.rejects(files.home('server'));
+    assert.equal(stream.destroyed, true);
+  },
+);
+
+test(
+  'a folder replacement uses the listing and leaves the two transfer sessions isolated',
+  { skip, timeout: 30000 },
+  async (t) => {
+    const f = await fixture(t);
+    const source = join(f.remote, 'dataset');
+    const target = join(f.local, 'dataset');
+    mkdirSync(source);
+    const sizes = [0, 1, 3, 19, 1234, 32768, 32769];
+    for (const size of sizes) writeFileSync(join(source, String(size)), Buffer.alloc(size, 42));
+    const sessions = [];
+    observeSftp(t, (channel, place) => {
+      sessions.push({
+        place,
+        stat: t.mock.method(channel, 'stat'),
+        staged: t.mock.method(channel, 'fastGet'),
+      });
+    });
+    const copied = await f.files.transfer({
+      from: { target: 'server', paths: [f.at(source)] },
+      to: { target: 'other', dir: f.at(f.local) },
+    });
+    assert.deepEqual(copied, { files: sizes.length, bytes: sizes.reduce((a, b) => a + b) });
+    for (const size of sizes)
+      assert.deepEqual(readFileSync(join(target, String(size))), Buffer.alloc(size, 42));
+    assert.equal(f.opened(), 1);
+    assert.deepEqual(
+      sessions.map(({ place, stat }) => [place, stat.mock.callCount()]),
+      [
+        ['server', 1], // The root. Each regular file already had a size in READDIR.
+        ['other', 0], // Replacing needs no destination metadata.
+      ],
+    );
+    assert.deepEqual(
+      sessions[0].staged.mock.calls.map((call) => call.arguments[0]),
+      [f.at(join(source, '32769'))],
+    );
+  },
+);
+
+test(
+  'copying over the same remote file and a failed source read both preserve its contents',
+  { skip, timeout: 30000 },
+  async (t) => {
+    const f = await fixture(t);
+    const source = join(f.remote, 'notes.txt');
+    writeFileSync(source, 'original');
+    const copy = (options) =>
+      f.files.transfer({
+        from: { target: 'server', paths: [f.at(source)] },
+        to: { target: 'server', dir: f.at(f.remote) },
+        ...options,
+      });
+    const controller = new AbortController();
+    await assert.rejects(
+      copy({
+        signal: controller.signal,
+        progress: ({ done, total }) => {
+          if (done === total / 2) controller.abort();
+        },
+      }),
+      (error) => error.cancelled === true,
+    );
+    assert.equal(readFileSync(source, 'utf8'), 'original');
+    await copy();
+    assert.equal(readFileSync(source, 'utf8'), 'original');
+    observeSftp(t, (channel) => {
+      t.mock.method(channel, 'read', (_handle, _bytes, _offset, _length, _position, done) =>
+        done(Object.assign(new Error('read denied'), { code: 3 })),
+      );
+    });
+    await assert.rejects(copy(), (error) => error.phrase.key === 'desktop:files.protected');
+    assert.equal(readFileSync(source, 'utf8'), 'original');
+    assert.equal(f.opened(), 1);
+  },
+);
+
+test(
+  'remote copies handle short reads and fall back when the size changes or fstat is unavailable',
+  { skip, timeout: 30000 },
+  async (t) => {
+    const f = await fixture(t);
+    const source = join(f.remote, 'notes.txt');
+    const target = join(f.local, 'notes.txt');
+    let change;
+    const staged = [];
+    observeSftp(t, (channel, place) => {
+      if (place !== 'server') return;
+      staged.push(t.mock.method(channel, 'fastGet'));
+      const { read, open } = channel;
+      t.mock.method(channel, 'read', (handle, bytes, offset, length, position, done) =>
+        read.call(channel, handle, bytes, offset, Math.min(3, length), position, done),
+      );
+      if (change === 'unsupported')
+        t.mock.method(channel, 'fstat', (_handle, done) =>
+          done(Object.assign(new Error('unsupported'), { code: 8 })),
+        );
+      else if (change !== undefined)
+        t.mock.method(
+          channel,
+          'open',
+          (...args) => {
+            writeFileSync(source, change);
+            return open.apply(channel, args);
+          },
+          { times: 1 },
+        );
+    });
+    for (change of [undefined, 'grew after the initial stat', '', 'unsupported']) {
+      writeFileSync(source, 'original');
+      writeFileSync(target, 'previous contents');
+      await f.files.transfer({
+        from: { target: 'server', paths: [f.at(source)] },
+        to: { target: 'other', dir: f.at(f.local) },
+      });
+      assert.deepEqual(readFileSync(target), readFileSync(source));
+    }
+    assert.deepEqual(
+      staged.map((method) => method.mock.callCount()),
+      [0, 1, 1, 1],
+    );
+  },
+);
 
 test(
   'lists, reads, makes, renames and removes files on the service and here alike',

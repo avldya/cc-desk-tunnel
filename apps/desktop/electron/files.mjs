@@ -27,7 +27,7 @@ const cancelled = () => failure('desktop:files.cancelled', undefined, { cancelle
 //
 // Paths are as the target names them: this computer's own, the service's POSIX ones, and those of a Windows
 // computer as its OpenSSH writes them (`/C:/Users/...`, see `sftpPath`). A transfer is a copy from one target to
-// another: SFTP's own parallel transfer where this computer is one end, through a file here between two others.
+// another: SFTP's own parallel transfer where this computer is one end, a complete snapshot between two others.
 // An unfinished copy stays as far as it got, and may be resumed.
 
 const S_IFMT = 0o170000;
@@ -64,6 +64,43 @@ const call = (run, signal) =>
       done(error);
     }
   });
+
+// One chunk of ssh2's fastGet fits in its usual buffer. Reuse it for the upload instead of writing it to disk
+// and reading it back. Keep the same SFTP operations and finish reading before opening (and truncating) the
+// destination: two paths can name the same file. On any error the copy ends both of its private sessions.
+async function copySmall(source, destination, item, step, signal) {
+  if (!Number.isSafeInteger(item.size) || item.size < 0 || item.size > 32 * 1024) return false;
+  const input = await call((done) => source.open(item.file, 'r', done), signal);
+  // A listing can be stale. Check the open handle like fastGet, never allocate from an unbounded size.
+  const info = await call((done) => source.fstat(input, done), signal).catch((error) => {
+    // Some servers only support stat. Let fastGet apply its normal fallback on an SFTP status error.
+    if (typeof error.code !== 'number') throw error;
+    return null;
+  });
+  if (!info || info.size !== item.size || kindOf(info.mode) !== 'file') {
+    await call((done) => source.close(input, done), signal);
+    return false;
+  }
+  const bytes = Buffer.alloc(item.size);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const count = await call(
+      (done) => source.read(input, bytes, offset, bytes.length - offset, offset, done),
+      signal,
+    );
+    if (!count) throw new Error('Unexpected end of file');
+    offset += count;
+  }
+  await call((done) => source.close(input, done), signal);
+  if (bytes.length) step(bytes.length / 2);
+  const output = await call((done) => destination.open(item.target, 'w', done), signal);
+  if (bytes.length) {
+    await call((done) => destination.write(output, bytes, 0, bytes.length, 0, done), signal);
+    step(bytes.length / 2);
+  }
+  await call((done) => destination.close(output, done), signal);
+  return true;
+}
 
 // The same few operations on this computer's files and over SFTP.
 const localFiles = {
@@ -191,6 +228,7 @@ export function fileError(error, target) {
 export function createFiles({ open }) {
   let client = null;
   let connecting = null;
+  let handshake = null;
   // The SFTP session of each target the panel looks at; transfers open their own, which end with them.
   const sessions = new Map();
   let closed = false;
@@ -199,11 +237,25 @@ export function createFiles({ open }) {
     connecting ??= (async () => {
       // Loaded when the panel first reaches the service, not with every connection's main process.
       const { default: ssh2 } = await import('ssh2');
+      if (closed) throw failure('desktop:files.closed');
       const stream = await open();
+      if (closed || stream.destroyed) {
+        stream.destroy();
+        throw failure('desktop:files.closed');
+      }
+      handshake = stream;
       const created = new ssh2.Client();
       await new Promise((resolve, reject) => {
         created.once('ready', resolve);
-        created.once('error', reject);
+        created.on('error', reject);
+        // After the SSH greeting a disconnect can clear ssh2's timer without emitting an error.
+        created.once('close', () => {
+          if (handshake === stream) reject(failure('desktop:files.closed'));
+          if (client === created) {
+            client = null;
+            sessions.clear();
+          }
+        });
         // The connection was signed in to the service already, and its certificate checked: SSH asks no more.
         created.connect({
           sock: stream,
@@ -215,18 +267,16 @@ export function createFiles({ open }) {
         stream.destroy();
         throw error;
       });
-      created.on('error', () => {});
-      created.once('close', () => {
-        if (client === created) client = null;
-        sessions.clear();
-      });
-      if (closed) {
+      if (closed || stream.destroyed) {
         created.end();
         throw failure('desktop:files.closed');
       }
       client = created;
       return created;
-    })().finally(() => (connecting = null));
+    })().finally(() => {
+      handshake = null;
+      connecting = null;
+    });
     return connecting;
   }
   async function openSftp(target) {
@@ -335,9 +385,16 @@ export function createFiles({ open }) {
       // What is to be copied, files with their sizes, each with where it goes.
       const plan = [];
       const ancestors = new Set();
-      async function walk(file, into) {
+      async function walk(file, into, entry) {
         if (signal?.aborted) throw cancelled();
-        const info = await read.stat(file);
+        // For replacement the size is just for progress. Keep following links and checking resume offsets
+        // with stat. The actual copy still measures its source on the open handle.
+        const listed =
+          conflict === 'replace' &&
+          entry?.kind === 'file' &&
+          Number.isSafeInteger(entry.size) &&
+          entry.size >= 0;
+        const info = listed ? entry : await read.stat(file);
         const target = join(to.target, into, baseName(from.target, file));
         if (info.kind === 'directory') {
           const actual = await read.realpath(file);
@@ -346,7 +403,7 @@ export function createFiles({ open }) {
           plan.push({ directory: target });
           for (const entry of await read.list(file))
             if (entry.kind === 'directory' || entry.kind === 'file' || entry.target)
-              await walk(join(from.target, file, entry.name), target);
+              await walk(join(from.target, file, entry.name), target, entry);
           ancestors.delete(actual);
         } else plan.push({ file, target, size: info.size });
       }
@@ -369,7 +426,8 @@ export function createFiles({ open }) {
           });
           continue;
         }
-        const existing = await write.stat(item.target).catch(() => null);
+        const existing =
+          conflict === 'replace' ? null : await write.stat(item.target).catch(() => null);
         if (signal?.aborted) throw cancelled();
         let start = 0;
         if (existing) {
@@ -387,9 +445,13 @@ export function createFiles({ open }) {
         if (conflict === 'resume' && existing?.kind === 'file' && existing.size === item.size) {
           done += item.size;
         } else if (start > 0 || (source && destination)) {
-          // Resuming, or between two targets that are not this computer: the stream's way, from where it stopped.
+          // For a fresh copy between two remote places, finish the first leg before writing anything.
           if (source && destination && start === 0) {
-            // Through a file here, so that both legs go at SFTP's parallel speed.
+            if (await copySmall(source, destination, item, step, signal)) {
+              tell(name, true);
+              continue;
+            }
+            // Larger files keep both legs at SFTP's parallel speed.
             temporary ??= await mkdtemp(path.join(tmpdir(), 'cc-desk-tunnel-copy-'));
             const between = path.join(temporary, 'part');
             await call(
@@ -470,6 +532,7 @@ export function createFiles({ open }) {
     parent,
     close() {
       closed = true;
+      handshake?.destroy();
       client?.end();
       client = null;
       sessions.clear();
