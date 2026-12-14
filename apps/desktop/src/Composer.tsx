@@ -174,22 +174,28 @@ export default function Composer({
   const second = running && enterQueues ? sendNow : enqueue;
   const [holding, setHolding] = useState(false);
   const holdTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  // A press that was held is no click, whether it counted or not.
+  // A held or cancelled press must not send again on release, even if the run ended.
   const held = useRef(false);
-  useEffect(
+  useLayoutEffect(
     () => () => {
-      clearTimeout(holdTimer.current);
-      setHolding(false);
+      // The timer captured the draft and action at pointer down. Never submit an old
+      // draft with a newer edit's acknowledgement, or after switching sessions.
+      if (holdTimer.current !== undefined) {
+        held.current = true;
+        release();
+      }
     },
-    [running],
+    [session.id, running, draft, inputDisabled, enterQueues, scenario],
   );
   function press() {
     held.current = false;
+    if (!running) return;
     clearTimeout(holdTimer.current);
     holdTimer.current = setTimeout(() => {
       held.current = true;
       setHolding(true);
       holdTimer.current = setTimeout(() => {
+        holdTimer.current = undefined;
         setHolding(false);
         second();
       }, HOLD_MS - HELD_MS);
@@ -197,6 +203,7 @@ export default function Composer({
   }
   function release() {
     clearTimeout(holdTimer.current);
+    holdTimer.current = undefined;
     setHolding(false);
   }
   const tooLong = draft.length > messageLimit;
@@ -601,17 +608,17 @@ export default function Composer({
                       : t('session:composer.send')
                 }
                 disabled={!draft.trim() || tooLong || inputDisabled}
+                onPointerDown={(event) => event.button === 0 && press()}
+                onClick={(event) => {
+                  if (!held.current || !event.detail) return;
+                  held.current = false;
+                  event.preventDefault();
+                }}
                 {...(running && {
-                  onPointerDown: (event) => event.button === 0 && press(),
                   onPointerUp: release,
                   onPointerLeave: release,
                   onPointerCancel: release,
                   onContextMenu: (event) => event.preventDefault(),
-                  onClick: (event) => {
-                    if (!held.current) return;
-                    held.current = false;
-                    event.preventDefault();
-                  },
                 })}
               >
                 <ArrowUp />

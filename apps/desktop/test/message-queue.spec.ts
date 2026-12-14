@@ -29,6 +29,28 @@ test('Alt+Enter or a hold of the send button queues drafts until the running tur
   await expect(queue).toHaveCount(0);
 });
 
+test('editing during a hold cancels the press and keeps the new draft', async ({ page }) => {
+  await page.clock.install();
+  await page.goto('/');
+  await login(page);
+  await createSession(page, '长按编辑');
+  await send(page, 'first turn', 'tool');
+  await expect(page.getByRole('button', { name: '允许', exact: true })).toBeVisible();
+  const input = page.getByRole('textbox', { name: '消息' });
+  await input.fill('original');
+  await page.getByRole('button', { name: '发送消息' }).hover();
+  await page.mouse.down();
+  await page.clock.runFor(250);
+  await input.fill('changed while holding');
+  await page.clock.runFor(600);
+  await page.mouse.up();
+  await expect(input).toHaveValue('changed while holding');
+  await input.press('Alt+Enter');
+  await expect(page.getByRole('region', { name: '排队消息' }).getByRole('listitem')).toHaveText([
+    'changed while holding',
+  ]);
+});
+
 test('Enter queues instead while Claude works when the setting says so', async ({ page }) => {
   await page.addInitScript(() =>
     localStorage.setItem('proxy-prefs', JSON.stringify({ enterQueues: true })),
