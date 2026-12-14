@@ -73,4 +73,6 @@ npm test
 git diff --check
 ```
 
-`npm run check` 检查的是 Git 索引，新增文件要先暂存；它只识别少数秘密特征，不是专业的秘密扫描器。涉及界面行为时运行 `npm run test:ui`（先 `npm run setup:desktop`，并安装 Playwright 浏览器或设置 `PLAYWRIGHT_CHANNEL=chrome`）。模拟服务上的测试结果与真实 Claude 的验证分别记录，不能互相替代。
+`npm run check` 先检查 Git 索引，新增文件要先暂存。它只识别少数秘密特征。随后从工作树读取协议和浏览器权限清单，核对 [Protocol.tla](../formal/Protocol.tla) 与 [Protocol.cfg](../formal/Protocol.cfg)，该步骤无需 Java。增加命令时应先决定浏览器权限，再同步模型。完整的 TLC 验证另行执行。
+
+涉及界面行为时运行 `npm run test:ui`（先 `npm run setup:desktop`，并安装 Playwright 浏览器或设置 `PLAYWRIGHT_CHANNEL=chrome`）。模拟服务上的测试结果与真实 Claude 的验证分别记录，不能互相替代。
