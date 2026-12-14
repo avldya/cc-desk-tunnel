@@ -3244,36 +3244,33 @@ export function createProxyServer(options: ServerOptions) {
   const bgWaiters = new Set<BgWaiter>();
   let bgRequests: { close(): Promise<void> } | undefined;
 
-  function settleBgWaiters(deviceId: string, services: BgServiceSummary[]) {
+  function settleBgWaiters(
+    deviceId: string,
+    services: BgServiceSummary[],
+    departure?: 'left' | 'disconnected',
+  ) {
     for (const waiter of [...bgWaiters]) {
       if (waiter.device !== deviceId) continue;
       const found = services.find((svc) => svc.name === waiter.name);
-      if (!found)
-        waiter.finish({ outcome: 'vanished', computer: waiter.computer, serviceName: waiter.name });
-      else if (found.state !== 'running')
-        waiter.finish({ outcome: 'waited', computer: waiter.computer, service: found });
-    }
-  }
-  function markBgDeviceOnline(deviceId: string) {
-    for (const waiter of bgWaiters) {
-      if (waiter.device === deviceId && waiter.awayTimer) {
+      if (found) {
         clearTimeout(waiter.awayTimer);
         waiter.awayTimer = undefined;
+        if (found.state !== 'running')
+          waiter.finish({ outcome: 'waited', computer: waiter.computer, service: found });
+        continue;
       }
-    }
-  }
-  function markBgDeviceAway(deviceId: string, left: boolean) {
-    const waitMs = Math.max(graceMs, 60_000);
-    for (const waiter of [...bgWaiters]) {
-      if (waiter.device !== deviceId) continue;
-      if (left) {
-        waiter.finish({ outcome: 'offline', computer: waiter.computer });
-      } else if (!waiter.awayTimer) {
-        waiter.awayTimer = setTimeout(
-          () => waiter.finish({ outcome: 'offline', computer: waiter.computer }),
-          waitMs,
+      // The desktop and ccdt reconnect separately. Only a snapshot containing this service
+      // ends its grace period, even if the other client keeps sending its own snapshots.
+      if (waiter.awayTimer) continue;
+      const missing = () =>
+        waiter.finish(
+          seats.get(deviceId)?.peers.size
+            ? { outcome: 'vanished', computer: waiter.computer, serviceName: waiter.name }
+            : { outcome: 'offline', computer: waiter.computer },
         );
-      }
+      if (departure === 'disconnected')
+        waiter.awayTimer = setTimeout(missing, Math.max(graceMs, 60_000));
+      else missing();
     }
   }
   function requestDeviceBg(
@@ -3819,7 +3816,6 @@ export function createProxyServer(options: ServerOptions) {
     seat.away = undefined;
     seat.place = place;
     seat.peers.add(peer);
-    markBgDeviceOnline(device);
     return seat;
   }
   // The channel that carries a computer's commands: its desktop client's while one is there, for some of the
@@ -3897,8 +3893,9 @@ export function createProxyServer(options: ServerOptions) {
         seat.door.use(carrierOf(seat));
         if (hadSessionMcp !== seat.door.sessionMcp) refreshRunMcps(seat.device);
       }
+      if (bgWaiters.size)
+        settleBgWaiters(seat.device, seatBg(seat), peer.left ? 'left' : 'disconnected');
       if (!seat.peers.size) {
-        markBgDeviceAway(seat.device, peer.left);
         const waiting =
           [...runs.values()].some((run) => run.device === seat.device) ||
           [...terminals.values()].some((terminal) => terminal.device === seat.device);

@@ -25,6 +25,7 @@ import {
   formatBgOutcome,
   parseBgArgs,
   quoteShellCommand,
+  type BgCommandOutcome,
 } from '../src/bg-command.ts';
 import { createProxyServer } from '../src/server.ts';
 import { sessionSsh } from '../src/tunnel.ts';
@@ -81,6 +82,7 @@ async function serverFixture(t: TestContext, graceMs = 2000) {
     deviceId = randomUUID(),
     platform = 'win32' as 'win32' | 'darwin' | 'linux',
     tunnel = true,
+    desktop = false,
     shells = ['pwsh', 'bash'] as ('pwsh' | 'bash' | 'zsh')[],
   } = {}) {
     const socket = new WebSocket(wsUrl);
@@ -102,7 +104,9 @@ async function serverFixture(t: TestContext, graceMs = 2000) {
         tunnel,
       }),
     );
-    socket.send(JSON.stringify({ type: 'device', id: deviceId, platform }));
+    socket.send(
+      JSON.stringify({ type: 'device', id: deviceId, platform, desktop: desktop || undefined }),
+    );
     const ready = await next('ready');
     if (tunnel) {
       await next('tunnel.offer');
@@ -968,22 +972,23 @@ test('window and browser connections can view bg.log and send bg.stop, desktop w
   assert.equal(closeCode, 4003);
 });
 
+const service = (name: string): BgServiceSummary => ({
+  name,
+  command: `npm run ${name}`,
+  shell: 'pwsh',
+  cwd: 'D:\\app',
+  state: 'running',
+  pid: 7000,
+  startedAt: new Date().toISOString(),
+  endedAt: null,
+  exitCode: null,
+});
+
 test('services held by two clients of one computer are all listed, and each is stopped where it runs', async (t) => {
   const fx = await serverFixture(t);
   const deviceId = randomUUID();
   // `ccdt online` started a service, then the desktop client of the same computer took the commands over.
   const online = await fx.connectPeer({ deviceName: 'WorkPC', deviceId });
-  const service = (name: string): BgServiceSummary => ({
-    name,
-    command: `npm run ${name}`,
-    shell: 'pwsh',
-    cwd: 'D:\\app',
-    state: 'running',
-    pid: 7000,
-    startedAt: new Date().toISOString(),
-    endedAt: null,
-    exitCode: null,
-  });
   online.socket.send(JSON.stringify({ type: 'bg.offer', services: [service('api')] }));
   const desktop = await fx.connectPeer({ deviceName: 'WorkPC', deviceId });
   desktop.socket.send(JSON.stringify({ type: 'bg.offer', services: [service('web')] }));
@@ -1021,3 +1026,67 @@ test('services held by two clients of one computer are all listed, and each is s
   assert.equal((await desktop.next('response', (m) => m.requestId === requestId)).ok, true);
   assert.deepEqual(asked, ['online:stop:api']);
 });
+
+for (const leaving of [true, false]) {
+  test('services wait follows each holder on ' + (leaving ? 'leave' : 'disconnect'), async (t) => {
+    const fx = await serverFixture(t);
+    const device = { deviceId: randomUUID(), deviceName: 'WorkPC' };
+    const online = await fx.connectPeer(device);
+    const desktop = await fx.connectPeer({ ...device, desktop: true });
+    const requestId = randomUUID();
+    desktop.socket.send(
+      JSON.stringify({ type: 'session.create', requestId, title: 'wait', projectPath: 'D:\\app' }),
+    );
+    const session = (await desktop.next('response', (m) => m.requestId === requestId)).sessionId!;
+    const api = service('api');
+    const web = service('web');
+    const build = service('build');
+    online.socket.send(JSON.stringify({ type: 'bg.offer', services: [api, build] }));
+    desktop.socket.send(JSON.stringify({ type: 'bg.offer', services: [web] }));
+    await desktop.next('devices', (m) => m.devices.some((d) => d.bg?.length === 3));
+    desktop.messages.length = 0;
+
+    // Send the CLI's wire request with no --timeout. Bound only the test socket's lifetime.
+    function wait(name: string) {
+      const socket = connect(fx.socketPath);
+      socket.setTimeout(20_000, () => socket.destroy());
+      socket.write(JSON.stringify({ session, action: 'wait', name }) + '\n');
+      let text = '';
+      socket.on('data', (chunk) => (text += chunk));
+      return once(socket, 'close').then((): BgCommandOutcome | undefined =>
+        text ? JSON.parse(text) : undefined,
+      );
+    }
+    const apiResult = wait('api');
+    const webResult = wait('web');
+    const buildResult = wait('build');
+    // Have the listener process another command before removing the holder.
+    assert.equal((await runBgCli(fx.socketPath, session, ['list'])).code, 0);
+    if (leaving) {
+      online.socket.send(JSON.stringify({ type: 'leave' }));
+      online.socket.close();
+    } else {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      online.socket.terminate();
+    }
+    await desktop.next('devices', (m) =>
+      m.devices.some((d) => d.bg?.length === 1 && d.bg[0].name === 'web'),
+    );
+    if (!leaving) {
+      desktop.socket.send(JSON.stringify({ type: 'bg.offer', services: [{ ...web, pid: 7001 }] }));
+      await desktop.next('devices');
+      const restored = await fx.connectPeer(device);
+      restored.socket.send(JSON.stringify({ type: 'bg.offer', services: [build] }));
+      await desktop.next('devices', (m) => m.devices.some((d) => d.bg?.length === 2));
+      t.mock.timers.tick(60_000);
+      t.mock.timers.reset();
+      const done = { ...build, state: 'stopped', pid: null, endedAt: new Date().toISOString() };
+      restored.socket.send(JSON.stringify({ type: 'bg.offer', services: [done] }));
+    }
+    assert.equal((await apiResult)?.outcome, 'vanished');
+    assert.equal((await buildResult)?.outcome, leaving ? 'vanished' : 'waited');
+    const stopped = { ...web, state: 'stopped', pid: null, endedAt: new Date().toISOString() };
+    desktop.socket.send(JSON.stringify({ type: 'bg.offer', services: [stopped] }));
+    assert.equal((await webResult)?.outcome, 'waited');
+  });
+}
