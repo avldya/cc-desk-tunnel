@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -108,6 +108,44 @@ async function fixture(t: TestContext, seed?: (store: SessionStore) => void) {
   }
   return { connect, store: server.store, serverModule };
 }
+
+test('unreadable credentials reject new inputs before commit and preserve a queued draft for retry', async (t) => {
+  const { connect, store } = await fixture(t);
+  const sender = await connect();
+  const created = await sender.request({ type: 'server.session.create', title: 'billing' });
+  assert.ok(created.ok && created.sessionId);
+  const sessionId = created.sessionId;
+  const key = 'sk-ant-api03-' + randomUUID();
+  const file = join(store.directory, 'credentials.json');
+  writeFileSync(file, JSON.stringify({ apiKey: key, use: 'unknown' }));
+  assert.ok((await sender.request({ type: 'quota.watch', active: true })).ok);
+  assert.equal(quotas.wanted(), false);
+  const itemId = randomUUID();
+  const first = await sender.request({
+    type: 'message.send',
+    sessionId,
+    requestId: itemId,
+    text: 'draft',
+  });
+  assert.ok(!first.ok && first.code === 'credential_read_failed');
+  assert.equal(JSON.stringify(first).includes(key), false);
+  assert.ok((await sender.request({ type: 'queue.add', sessionId, itemId, text: 'draft' })).ok);
+  const send = { type: 'queue.send', sessionId, itemId };
+  const blocked = await sender.request(send);
+  assert.ok(!blocked.ok && blocked.code === 'credential_read_failed');
+  assert.equal(launches.length, 0);
+  assert.equal(store.userMessage(sessionId, itemId), undefined);
+  assert.equal(store.queue(sessionId).paused, true);
+  assert.deepEqual(
+    store.queue(sessionId).items.map((item) => item.id),
+    [itemId],
+  );
+  writeFileSync(file, JSON.stringify({ apiKey: key, use: 'api-key' }));
+  assert.ok((await sender.request(send)).ok);
+  assert.equal(store.queue(sessionId).items.length, 0);
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].environment?.[API_KEY_VARIABLE], key);
+});
 
 test('first and additional native inputs commit before subscribers, plugins and the SDK see them', async (t) => {
   const { connect, store } = await fixture(t);

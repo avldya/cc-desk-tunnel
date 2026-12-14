@@ -12,13 +12,20 @@ type Credentials = { use: CredentialUse; apiKey?: string };
 const file = (directory: string) => join(directory, 'credentials.json');
 
 export function readCredentials(directory: string): Credentials {
+  let value;
   try {
-    const value = JSON.parse(readFileSync(file(directory), 'utf8'));
-    const apiKey = typeof value?.apiKey === 'string' ? value.apiKey : undefined;
-    return { use: value?.use === 'api-key' && apiKey ? 'api-key' : 'subscription', apiKey };
-  } catch {
-    return { use: 'subscription' };
+    value = JSON.parse(readFileSync(file(directory), 'utf8'));
+  } catch (error) {
+    // Only an absent file means no key. A parse error may contain part of the key.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { use: 'subscription' };
   }
+  if (
+    (value?.use === 'api-key' || value?.use === 'subscription') &&
+    typeof value.apiKey === 'string' &&
+    apiKeyText.test(value.apiKey)
+  )
+    return { use: value.use, apiKey: value.apiKey };
+  throw new DomainError('credential_read_failed', phrase('service:account.credentialReadFailed'));
 }
 
 function writeCredentials(directory: string, credentials: Credentials) {
@@ -53,6 +60,7 @@ export function removeApiKey(directory: string) {
 }
 export function useCredential(directory: string, use: CredentialUse) {
   const credentials = readCredentials(directory);
+  if (credentials.use === use) return;
   if (use === 'api-key' && !credentials.apiKey)
     throw new DomainError('api_key_missing', phrase('service:account.apiKeyMissing'));
   writeCredentials(directory, { ...credentials, use });

@@ -375,9 +375,16 @@ export function createProxyServer(options: ServerOptions) {
   // Carriers and file panels bind to one live control connection by its random id.
   const peers = new Map<string, Peer>();
   // An API key has no plan quota to read.
-  quotas.wanted = () =>
-    readCredentials(store.directory).use !== 'api-key' &&
-    [...peers.values()].some((peer) => peer.quotaWanted);
+  quotas.wanted = () => {
+    if (![...peers.values()].some((peer) => peer.quotaWanted)) return false;
+    try {
+      return readCredentials(store.directory).use === 'subscription';
+    } catch (error) {
+      // An optional refresh must not interrupt a CLI that already has its credentials.
+      if (error instanceof DomainError && error.code === 'credential_read_failed') return false;
+      throw error;
+    }
+  };
   // The quota is the account's: every connection hears each change, and the usage periods follow it.
   quotas.changed = (quota) => {
     if (quota.rateLimits?.available) usage.observe(quota.rateLimits);
@@ -1091,7 +1098,7 @@ export function createProxyServer(options: ServerOptions) {
       sessionId,
     });
   }
-  async function native(run: Run) {
+  async function native(run: Run, claude: ClaudeOptions) {
     try {
       const { session } = store.get(run.sessionId);
       // The session's `ssh` is there whether or not its computer is (see `sessionSsh`): a compaction, which runs no
@@ -1120,7 +1127,7 @@ export function createProxyServer(options: ServerOptions) {
       };
       const said = store.promptValues(run.sessionId);
       const memory = store.memoryOf(session);
-      const status = await runClaude(chatClaude(), {
+      const status = await runClaude(claude, {
         sessionId: run.sessionId,
         nativeRoot: session.nativeRoot ?? session.id,
         projectPath: said.projectPath,
@@ -1675,7 +1682,7 @@ export function createProxyServer(options: ServerOptions) {
         watchPath(current.continued.statusPath, 1000, () => terminalStatus(current)),
       );
       send(peer, { type: 'terminal.opened', sessionId: command.sessionId, terminalId: current.id });
-    } catch {
+    } catch (error) {
       await current.process?.close();
       if (!current.process) removeTerminalFiles(current.continued);
       if (terminals.get(current.sessionId) === current) {
@@ -1683,6 +1690,7 @@ export function createProxyServer(options: ServerOptions) {
         if (!closing && compactions.settings.enabled) armCompaction(current.sessionId);
         advanceQueue(current.sessionId);
       }
+      if (error instanceof DomainError && error.code === 'credential_read_failed') throw error;
       throw new DomainError('terminal_failed', phrase('service:terminal.startFailed'));
     }
   }
@@ -2262,15 +2270,17 @@ export function createProxyServer(options: ServerOptions) {
       runs.set(command.sessionId, run);
       peer?.subscriptions.add(command.sessionId);
     };
-    if (options.claude) {
+    // Resolve the credential before committing the input or consuming a queued draft.
+    const claude = options.claude && chatClaude();
+    if (claude) {
       run.input = new NativeInput(run.sessionId, (event) => emit(run, event));
       run.input.submit(command.requestId, nativeInputText(text), (submitted) =>
         recordBatch(run, [message, running, submitted], started, queued),
       );
     } else recordBatch(run, [message, running], started, queued);
     track(
-      options.claude
-        ? native(run)
+      claude
+        ? native(run, claude)
         : simulate(
             run,
             { text, scenario, compact: command.type === 'session.compact' },

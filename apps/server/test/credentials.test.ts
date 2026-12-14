@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import {
+import fs, {
   chmodSync,
   existsSync,
   mkdtempSync,
@@ -9,9 +9,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { inspect } from 'node:util';
 import { WebSocket } from 'ws';
 import { PROTOCOL_VERSION, serverMessageSchema } from '@cc-desk-tunnel/protocol';
 import type { ServerMessage } from '@cc-desk-tunnel/protocol';
@@ -28,6 +30,7 @@ import {
   withSettings,
 } from '../src/credentials.ts';
 import { cliSettings } from '../src/claude.ts';
+import { DomainError } from '../src/errors.ts';
 import { terminalSettings } from '../src/terminal-transcript.ts';
 import { createProxyServer } from '../src/server.ts';
 
@@ -45,6 +48,7 @@ test('an API key is kept beside the subscription and switched to and from withou
   const directory = mkdtempSync(join(tmpdir(), 'credentials-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   assert.deepEqual(readCredentials(directory), { use: 'subscription' });
+  assert.equal(credentialLaunch(directory), undefined);
   assert.equal(
     code(() => useCredential(directory, 'api-key')),
     'api_key_missing',
@@ -66,11 +70,45 @@ test('an API key is kept beside the subscription and switched to and from withou
   removeApiKey(directory);
   assert.deepEqual(credentialState(directory), { use: 'subscription' });
   assert.equal(existsSync(join(directory, 'credentials.json')), false);
-
-  // A file not of this program's making is the subscription, as no file is.
-  writeFileSync(join(directory, 'credentials.json'), '{"use":"api-key"}');
-  assert.deepEqual(readCredentials(directory), { use: 'subscription', apiKey: undefined });
 });
+
+for (const [reason, contents] of [
+  ['EIO', JSON.stringify({ use: 'api-key', apiKey: KEY })],
+  ['malformed JSON', `{"use":"api-key","apiKey":${KEY}}`],
+  ['missing key', '{"use":"api-key"}'],
+]) {
+  test(`credentials survive ${reason} without switching accounts or leaking secrets`, (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'credentials-read-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const file = join(directory, 'credentials.json');
+    writeFileSync(file, contents);
+    const read = fs.readFileSync;
+    if (reason === 'EIO') {
+      const fault = t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
+        if (args[0] === file) throw Object.assign(new Error(KEY), { code: 'EIO' });
+        return read(...args);
+      });
+      // credentials.ts uses the named export of node:fs.
+      syncBuiltinESMExports();
+      t.after(() => {
+        fault.mock.restore();
+        syncBuiltinESMExports();
+      });
+    }
+    const failed = (error: unknown) => {
+      assert.ok(error instanceof DomainError);
+      assert.equal(error.code, 'credential_read_failed');
+      assert.doesNotMatch(inspect(error) + JSON.stringify(error), /sk-ant-|x{6}|Wxyz/);
+      return true;
+    };
+    assert.throws(() => useCredential(directory, 'subscription'), failed);
+    assert.equal(read(file, 'utf8'), contents);
+    assert.throws(() => readCredentials(directory), failed);
+    assert.throws(() => credentialLaunch(directory), failed);
+    assert.throws(() => useCredential(directory, 'api-key'), failed);
+    assert.equal(read(file, 'utf8'), contents);
+  });
+}
 
 test('what is pasted for an API key is checked, and the likely mistakes told', () => {
   assert.equal(

@@ -3656,6 +3656,7 @@ export type Resources = {
       apiKeyIsToken: '这是 setup token，不是 API key。请用“Setup token 登录”保存它。';
       apiKeyIsAdmin: '这是 Admin API key，只能管理组织，不能调用模型。请在 Claude Console 另建一个普通的 API key。';
       apiKeyMissing: '还没有保存 API key。';
+      credentialReadFailed: '无法读取已保存的账号设置。请检查服务端数据目录下的 credentials.json 及其访问权限后重试。';
       apiKeySaveFailed: '无法保存 API key：{{detail}}';
     };
     terminal: {
@@ -7797,6 +7798,7 @@ export type Messages = {
   'service:account.apiKeyIsToken': Record<string, never>;
   'service:account.apiKeyIsAdmin': Record<string, never>;
   'service:account.apiKeyMissing': Record<string, never>;
+  'service:account.credentialReadFailed': Record<string, never>;
   'service:account.apiKeySaveFailed': { detail: Value };
   'service:terminal.ended': Record<string, never>;
   'service:terminal.waiting': Record<string, never>;

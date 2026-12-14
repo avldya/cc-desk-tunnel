@@ -66,6 +66,7 @@
     "apiKeyIsToken": "This is a setup token, not an API key. Save it with “Sign in with a setup token”.",
     "apiKeyIsAdmin": "This is an Admin API key, which manages an organization and cannot call the models. Create an ordinary API key in the Claude Console.",
     "apiKeyMissing": "No API key is saved yet.",
+    "credentialReadFailed": "Cannot read the saved account settings. Check credentials.json and its permissions in the service data directory, then try again.",
     "apiKeySaveFailed": "Could not save the API key: {{detail}}"
   },
   "terminal": {
