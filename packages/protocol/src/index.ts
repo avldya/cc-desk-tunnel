@@ -62,7 +62,7 @@ const id = z.uuid();
 // An optional WebSocket subprotocol on reconnect. The first auth frame has to stay
 // readable by older services (including when the client is asking for an upgrade).
 export const directoryProtocol = (revision: string) => 'ccdt-directory.' + revision;
-export const directoryProtocolSchema = z.string().regex(/^ccdt-directory\.[a-f0-9-]{36}$/);
+export const directoryProtocolSchema = z.templateLiteral(['ccdt-directory.', id]);
 // A path tells its own system: a Windows one begins with a drive letter or two backslashes, anything else is
 // a POSIX one. Sessions of both kinds can be in one list, each from the computer it is on.
 export const isWindowsPath = (path: string) => /^[a-z]:[\\/]|^\\\\/i.test(path);

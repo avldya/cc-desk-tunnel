@@ -26,6 +26,8 @@ import {
   truncateBgLogTail,
   runWorking,
   commandSchema,
+  directoryProtocol,
+  directoryProtocolSchema,
   eventSchema,
   hostPath,
   mcpOfferSchema,
@@ -35,6 +37,20 @@ import {
   terminalControlSchema,
   tunnelCredentialsSchema,
 } from '../src/index.ts';
+
+test('only a single directory UUID passes through the reconnect subprotocol', () => {
+  const revision = randomUUID();
+  const offered = directoryProtocol(revision);
+  assert.equal(directoryProtocolSchema.parse(offered), offered);
+  for (const invalid of [
+    revision,
+    directoryProtocol('a'.repeat(36)),
+    directoryProtocol('-'.repeat(36)),
+    offered + ',other',
+    'other.' + revision,
+  ])
+    assert.equal(directoryProtocolSchema.safeParse(invalid).success, false);
+});
 
 test('tunnel credentials accept spaces in usernames without allowing config delimiters', () => {
   const credentials = {

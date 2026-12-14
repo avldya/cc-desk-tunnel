@@ -344,6 +344,12 @@ test('an index longer than Claude Code reads is told', (t) => {
   assert.equal(overfull(directory), false);
   writeFileSync(join(directory, 'MEMORY.md'), '- line\n'.repeat(201));
   assert.equal(overfull(directory), true);
+  writeFileSync(join(directory, 'MEMORY.md'), '\n'.repeat(200) + '末');
+  assert.equal(overfull(directory), true);
+  writeFileSync(join(directory, 'MEMORY.md'), '字'.repeat(8333) + 'x');
+  assert.equal(overfull(directory), false);
+  writeFileSync(join(directory, 'MEMORY.md'), '字'.repeat(8333) + 'xy');
+  assert.equal(overfull(directory), true);
   writeFileSync(join(directory, 'MEMORY.md'), `${'x'.repeat(25_001)}\n`);
   assert.equal(overfull(directory), true);
 });

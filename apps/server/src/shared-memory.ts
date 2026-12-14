@@ -1,10 +1,15 @@
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
+  constants,
   cpSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -45,14 +50,32 @@ export function withMemory<T extends Record<string, unknown>>(settings: T, direc
 
 // Whether the index of a memory is longer than Claude Code reads at the start of a session.
 export function overfull(directory: string) {
-  let text: string;
+  // Directory revalidation also runs on reconnect. A large or growing index must never
+  // require reading it in full, and a pipe in place of the index must not block login.
   try {
-    text = readFileSync(join(directory, INDEX), 'utf8');
+    const fd = openSync(join(directory, INDEX), constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return false;
+      if (stat.size > INDEX_BYTES) return true;
+      const bytes = Buffer.allocUnsafe(stat.size);
+      let length = 0;
+      while (length < bytes.length) {
+        const count = readSync(fd, bytes, length, bytes.length - length, null);
+        if (!count) break;
+        length += count;
+      }
+      let lines = 0;
+      for (let i = 0; i < length; i++) {
+        if ((i === 0 || bytes[i - 1] === 10) && ++lines > INDEX_LINES) return true;
+      }
+      return false;
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return false;
   }
-  const lines = text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
-  return lines > INDEX_LINES || Buffer.byteLength(text) > INDEX_BYTES;
 }
 
 // A new memory that starts as a copy of another, for a project the user takes out of a group.
