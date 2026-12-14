@@ -57,6 +57,12 @@ GHCR 上的包已设为公开，部署时不需要登录；`images` 推送后会
 
 开发用的服务器地址、账号、令牌等只放在被忽略的 `.local/`，不进入版本库、日志或文档。一次性的人工测试入口和与具体机器相关的脚本也放在那里；可复用的回归测试才提交。
 
+## 连接与历史基准
+
+在已安装依赖的工作区执行 `node scripts/benchmark-connections.mjs --out=sample.json`，也可以加 `--quick` 做小规模检查。输出文件必须是新文件。脚本在临时目录创建独立的服务、数据库和测试凭据，在回环 WSS 上完成真实认证、目录校验和设备上线，结束时移除临时数据。
+
+默认生成 1 万个会话和 10 万条事件，每轮 20 条。每项预热 3 次，记录 20 个样本和 P50、P95。连接计时从建连开始，到客户端解析出本机在线为止。历史首页、长缺口、短缺口和用量查询测量存储层耗时。对比旧提交时，复制同一脚本到旧工作区，用相同的 Node 版本、负载和机器运行。核对 `reused` 和 `readyBytes`，区分目录续接和完整登录。客户端与服务端同进程，不能将这个结果直接外推到公网、真实模型或最大并发数。
+
 ## 提交前检查
 
 ```sh
@@ -67,4 +73,6 @@ npm test
 git diff --check
 ```
 
-`npm run check` 检查的是 Git 索引，新增文件要先暂存；它只识别少数秘密特征，不是专业的秘密扫描器。涉及界面行为时运行 `npm run test:ui`（先 `npm run setup:desktop`，并安装 Playwright 浏览器或设置 `PLAYWRIGHT_CHANNEL=chrome`）。模拟服务上的测试结果与真实 Claude 的验证分别记录，不能互相替代。
+`npm run check` 先检查 Git 索引，新增文件要先暂存。它只识别少数秘密特征。随后从工作树读取协议和浏览器权限清单，核对 [Protocol.tla](../formal/Protocol.tla) 与 [Protocol.cfg](../formal/Protocol.cfg)，该步骤无需 Java。增加命令时应先决定浏览器权限，再同步模型。完整的 TLC 验证另行执行。
+
+涉及界面行为时运行 `npm run test:ui`（先 `npm run setup:desktop`，并安装 Playwright 浏览器或设置 `PLAYWRIGHT_CHANNEL=chrome`）。模拟服务上的测试结果与真实 Claude 的验证分别记录，不能互相替代。

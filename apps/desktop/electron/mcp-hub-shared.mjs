@@ -25,7 +25,11 @@ const SCOPE_PATH = '/_ccdt/hub/scope';
 const MAX_SCOPE_RESPONSE = 4096;
 const RELOAD_PATH = '/_ccdt/hub/reload';
 const BYE_PATH = '/_ccdt/hub/bye';
+const SESSION_MCP_PATH = '/_ccdt/hub/session-mcp';
 const AUTH_HEADER = 'x-ccdt-hub-auth';
+const STATE_DIGEST_HEADER = 'x-ccdt-hub-state-digest';
+const MIN_DIGEST_BYTES = 1024;
+const PROOF_HEADER = 'x-ccdt-hub-proof';
 const HUB_KEY_FILE = 'mcp-hub.key';
 const KEY_PATTERN = /^[a-f0-9]{64,}$/;
 const NONCE_PATTERN = /^[a-f0-9]{16,64}$/;
@@ -39,6 +43,8 @@ const PROBE_TIMEOUT_MS = 1_000;
 // How long after a socket refused a connection it is tried again before it is taken for stale (see tryBindServer).
 const STALE_RECHECK_MS = 50;
 const PENDING_STREAM_TIMEOUT_MS = 5_000;
+const SESSION_MCP_OPEN_TIMEOUT_MS = 5_000;
+const MAX_SESSION_MCP_BYTES = 4 * 1024 * 1024;
 
 export function hubKeyPath(base) {
   return join(resolve(base), HUB_KEY_FILE);
@@ -186,8 +192,11 @@ function statSafe(filePath) {
   }
 }
 
-function sameFile(a, b) {
-  return Boolean(a && b && a.ino === b.ino && a.dev === b.dev);
+// Whether two looks at a path saw the same file. The number of a file alone does not say so: Linux gives the
+// number of a socket just removed to the next one made, so a socket another process has bound since would pass
+// for the stale one it replaced, be removed, and leave two holders. The time it was last changed tells them apart.
+export function sameFile(a, b) {
+  return Boolean(a && b && a.ino === b.ino && a.dev === b.dev && a.ctimeMs === b.ctimeMs);
 }
 
 function prepareUdsDirectory({ dir, privateDir }) {
@@ -286,7 +295,12 @@ async function tryBindServer(
     }
 
     const code = bound.error?.code;
-    const contention = code === 'EADDRINUSE' || (endpointInfo.kind === 'pipe' && code === 'EACCES');
+    // Someone else has the endpoint. Where two processes bind a socket path at once, as the borrowers of a holder
+    // that died do, macOS may tell the one that lost by EEXIST.
+    const contention =
+      code === 'EADDRINUSE' ||
+      (endpointInfo.kind === 'uds' && code === 'EEXIST') ||
+      (endpointInfo.kind === 'pipe' && code === 'EACCES');
     if (!contention) {
       return { outcome: 'fallback', error: bound.error };
     }
@@ -361,12 +375,26 @@ function diskSnapshot(base) {
   return { hasEnabled: offer.length > 0, offer, statuses };
 }
 
+// A revision alone misses diagnostics (e.g. stderr or translated errors). Compare the entire
+// redacted state, scoped to the current holder key, excluding the per-request proof.
+function stateDigest(secret, { v, rev, hasEnabled, offer, statuses, sessionMcp }) {
+  // Keep the original v2 digest for holders without session MCP support.
+  const fields = [v, rev, hasEnabled, offer, statuses];
+  if (sessionMcp === true) fields.push(true);
+  return hmacHex(secret, `state:${JSON.stringify(fields)}`);
+}
+
 function sendJson(res, status, payload) {
   if (res.destroyed || res.writableEnded) return;
   const body = JSON.stringify(payload);
+  const bytes = Buffer.byteLength(body);
+  // Old borrowers get the same v2 body. Hashing tiny snapshots costs more than it saves.
+  if (bytes >= MIN_DIGEST_BYTES && Array.isArray(payload.statuses)) {
+    res.setHeader(STATE_DIGEST_HEADER, '1');
+  }
   res.writeHead(status, {
     'content-type': 'application/json',
-    'content-length': String(Buffer.byteLength(body)),
+    'content-length': String(bytes),
   });
   res.end(body);
 }
@@ -405,9 +433,11 @@ export class SharedMcpHub {
   // Borrower fields.
   #borrowerActive = false;
   #borrowerSecret = null;
+  #borrowerSessionMcp = false;
   #handshakeAuthRetries = 0;
   #clientId = randomUUID().slice(0, 12);
   #remoteRev = 0;
+  #remoteDigest = null;
   #cached;
   #pollReq = null;
   #pollRestartRequested = false;
@@ -417,6 +447,7 @@ export class SharedMcpHub {
   // Shared fields.
   #listeners = new Set();
   #pendingStreams = new Set();
+  #sessionMcpControllers = new Set();
 
   constructor(
     base,
@@ -489,6 +520,69 @@ export class SharedMcpHub {
     return () => this.#listeners.delete(listener);
   }
 
+  async openSessionMcp(registrationId, servers, { service, cwd, signal } = {}) {
+    if (this.#closed) throw new Error('MCP hub is closed');
+    signal?.throwIfAborted();
+    const controller = new AbortController();
+    this.#sessionMcpControllers.add(controller);
+    const lifetime = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const { promise: opened, resolve, reject } = Promise.withResolvers();
+    const timer = setTimeout(() => controller.abort(), SESSION_MCP_OPEN_TIMEOUT_MS);
+    timer.unref?.();
+    const closed = this.#holdSessionMcp(
+      registrationId,
+      servers,
+      { service, cwd },
+      lifetime,
+      resolve,
+    )
+      .catch((error) =>
+        reject(
+          Object.assign(new Error('Could not register session MCP services'), {
+            code: error?.code === 'session_mcp_unsupported' ? error.code : undefined,
+          }),
+        ),
+      )
+      .finally(() => this.#sessionMcpControllers.delete(controller));
+    try {
+      await opened;
+      return { close: () => controller.abort(), closed };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #holdSessionMcp(registrationId, servers, scope, signal, opened) {
+    while (!signal.aborted) {
+      if (this.#mode === 'starting') {
+        await new Promise((resolve) => {
+          const ready = () => {
+            unsubscribe();
+            signal.removeEventListener('abort', ready);
+            resolve();
+          };
+          const unsubscribe = this.subscribe(ready);
+          signal.addEventListener('abort', ready, { once: true });
+        });
+        continue;
+      }
+      if (this.#localHub) {
+        const registration = this.#localHub.openSessionMcp(registrationId, servers, {
+          ...scope,
+          signal,
+        });
+        opened();
+        await registration.closed;
+        return;
+      }
+      if (!this.#borrowerSessionMcp)
+        throw Object.assign(new Error(), { code: 'session_mcp_unsupported' });
+      await this.#borrowSessionMcp(registrationId, servers, scope, signal, opened);
+      if (!signal.aborted) this.#triggerFailover();
+    }
+    signal.throwIfAborted();
+  }
+
   setEager(eager) {
     const next = !!eager;
     if (this.#localEager === next) return;
@@ -552,6 +646,7 @@ export class SharedMcpHub {
     this.#closed = true;
     this.#mode = 'closed';
     this.#controller.abort();
+    for (const controller of this.#sessionMcpControllers) controller.abort();
 
     for (const pending of this.#pendingStreams) {
       clearTimeout(pending.timer);
@@ -662,6 +757,7 @@ export class SharedMcpHub {
       this.#borrowerSecret = null;
       this.#handshakeAuthRetries = 0;
       this.#remoteRev = 0;
+      this.#remoteDigest = null;
       this.#failoverPending = false;
       this.#startBorrowerPoll();
       return;
@@ -792,6 +888,7 @@ export class SharedMcpHub {
       hasEnabled: this.#localHub.hasEnabled(),
       offer,
       statuses,
+      sessionMcp: typeof this.#localHub.openSessionMcp === 'function',
     };
   }
 
@@ -824,12 +921,25 @@ export class SharedMcpHub {
       parsedUrl.pathname === SCOPE_PATH ||
       parsedUrl.pathname === STATE_PATH ||
       parsedUrl.pathname === RELOAD_PATH ||
-      parsedUrl.pathname === BYE_PATH;
+      parsedUrl.pathname === BYE_PATH ||
+      parsedUrl.pathname === SESSION_MCP_PATH;
 
     if (isInternalPath) {
       const nonce = parsedUrl.searchParams.get('nonce') ?? '';
       const rawAuth = req.headers[AUTH_HEADER];
       const auth = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
+      if (parsedUrl.pathname === SESSION_MCP_PATH) {
+        if (
+          req.method !== 'POST' ||
+          req.socket[MCP_SERVICE] ||
+          !verifyDirectionalHmac(this.#holderSecret, 'session-mcp', nonce, auth)
+        ) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        await this.#handleSessionMcp(req, res, nonce);
+        return;
+      }
       if (!verifyDirectionalHmac(this.#holderSecret, 'borrower', nonce, auth)) {
         sendJson(res, 401, { v: SHARED_HUB_VERSION, error: 'Unauthorized' });
         return;
@@ -873,8 +983,14 @@ export class SharedMcpHub {
         const onClose = () => waiter.finish(0, undefined);
         const timer = setTimeout(() => {
           if (!this.#closed && this.#localHub && this.#holderSecret) {
+            const state = this.#buildStatePayload();
+            const digest = req.headers[STATE_DIGEST_HEADER];
+            const unchanged =
+              after === state.rev &&
+              typeof digest === 'string' &&
+              constantTimeHexEqual(digest, stateDigest(this.#holderSecret, state));
             waiter.finish(200, {
-              ...this.#buildStatePayload(),
+              ...(unchanged ? { v: state.v, rev: state.rev, unchanged: true } : state),
               proof: hmacHex(this.#holderSecret, `holder:${nonce}`),
             });
           } else {
@@ -921,6 +1037,30 @@ export class SharedMcpHub {
 
     // All `/mcp/<name>` requests run through the exact same HTTP handler as in-process `accept()`.
     await this.#localHub.handleHttp(req, res);
+  }
+
+  async #handleSessionMcp(req, res, nonce) {
+    let registration;
+    try {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > MAX_SESSION_MCP_BYTES) throw new Error();
+        chunks.push(chunk);
+      }
+      if (res.destroyed || !this.#localHub) return;
+      const { registrationId, servers, service, cwd } = JSON.parse(Buffer.concat(chunks));
+      registration = this.#localHub.openSessionMcp(registrationId, servers, { service, cwd });
+    } catch {
+      sendJson(res, 400, { error: 'Invalid session MCP registration' });
+      return;
+    }
+    // Keep a response open on the registration socket. Its closure is the holder's notice that
+    // the registering process has exited, including when it could not send an explicit goodbye.
+    res.once('close', registration.close);
+    res.writeHead(200, { [PROOF_HEADER]: hmacHex(this.#holderSecret, `session-holder:${nonce}`) });
+    res.flushHeaders();
   }
 
   async #closeServerAndUnlink(server, boundStat) {
@@ -981,6 +1121,50 @@ export class SharedMcpHub {
   }
 
   // --- Borrower implementation ---
+
+  #borrowSessionMcp(registrationId, servers, { service, cwd }, signal, opened) {
+    const secret = this.#borrowerSecret;
+    const nonce = randomBytes(16).toString('hex');
+    const body = JSON.stringify({ registrationId, servers, service, cwd });
+    const length = Buffer.byteLength(body);
+    if (length > MAX_SESSION_MCP_BYTES) throw new Error('Session MCP registration is too large');
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          socketPath: this.#endpointInfo.endpoint,
+          path: `${SESSION_MCP_PATH}?nonce=${nonce}`,
+          method: 'POST',
+          headers: {
+            [AUTH_HEADER]: hmacHex(secret, `session-mcp:${nonce}`),
+            'content-type': 'application/json',
+            'content-length': length,
+          },
+          agent: false,
+          signal,
+          timeout: SESSION_MCP_OPEN_TIMEOUT_MS,
+        },
+        (res) => {
+          res.once('error', resolve);
+          res.resume();
+          if (
+            res.statusCode !== 200 ||
+            !verifyDirectionalHmac(secret, 'session-holder', nonce, res.headers[PROOF_HEADER])
+          ) {
+            reject(new Error('MCP hub rejected session registration'));
+            req.destroy();
+            return;
+          }
+          req.setTimeout(0);
+          res.once('close', resolve);
+          opened();
+        },
+      );
+      req.once('timeout', () => req.destroy());
+      req.once('error', resolve);
+      req.once('close', resolve);
+      req.end(body);
+    });
+  }
 
   // Pipes the stream's bytes to the holder; one of a service first says which, and its bytes follow once the holder
   // has taken that in.
@@ -1096,6 +1280,7 @@ export class SharedMcpHub {
     this.#failoverPending = true;
     this.#mode = 'starting';
     this.#remoteRev = 0;
+    this.#remoteDigest = null;
 
     if (this.#pollReq) {
       try {
@@ -1146,6 +1331,7 @@ export class SharedMcpHub {
     this.#borrowerSecret = secret;
 
     const nonce = randomBytes(16).toString('hex');
+    const digest = this.#remoteDigest;
     const query = new URLSearchParams({
       after: String(this.#remoteRev),
       eager: this.#localEager ? '1' : '0',
@@ -1171,7 +1357,10 @@ export class SharedMcpHub {
         socketPath: this.#endpointInfo.endpoint,
         path: `${STATE_PATH}?${query.toString()}`,
         method: 'GET',
-        headers: { [AUTH_HEADER]: hmacHex(secret, `borrower:${nonce}`) },
+        headers: {
+          [AUTH_HEADER]: hmacHex(secret, `borrower:${nonce}`),
+          ...(digest ? { [STATE_DIGEST_HEADER]: digest } : {}),
+        },
         agent: false,
       },
       (res) => {
@@ -1206,14 +1395,22 @@ export class SharedMcpHub {
             return;
           }
 
+          const unchanged =
+            digest !== null &&
+            this.#mode === 'borrower' &&
+            data?.unchanged === true &&
+            data.rev === this.#remoteRev &&
+            data.hasEnabled === undefined &&
+            data.offer === undefined &&
+            data.statuses === undefined &&
+            data.sessionMcp === undefined;
           if (
             res.statusCode !== 200 ||
             !data ||
             typeof data !== 'object' ||
             data.v !== SHARED_HUB_VERSION ||
             !Number.isInteger(data.rev) ||
-            !Array.isArray(data.offer) ||
-            !Array.isArray(data.statuses)
+            (!unchanged && (!Array.isArray(data.offer) || !Array.isArray(data.statuses)))
           ) {
             const detail =
               data && typeof data === 'object' && 'v' in data
@@ -1235,27 +1432,32 @@ export class SharedMcpHub {
             return;
           }
 
-          const firstHandshake = this.#mode !== 'borrower';
-          const prevRev = this.#remoteRev;
-          const prevSerialized = JSON.stringify(this.#cached);
-          this.#mode = 'borrower';
-          this.#handshakeAuthRetries = 0;
-          this.#remoteRev = data.rev;
-          this.#cached = {
-            hasEnabled: !!data.hasEnabled,
-            offer: data.offer,
-            statuses: data.statuses,
-          };
-          if (firstHandshake) {
-            this.#flushPendingStreams();
-          }
-          if (
-            firstHandshake ||
-            prevRev === 0 ||
-            prevRev !== data.rev ||
-            JSON.stringify(this.#cached) !== prevSerialized
-          ) {
-            this.#emitChange();
+          if (!unchanged) {
+            const firstHandshake = this.#mode !== 'borrower';
+            const sessionMcp = data.sessionMcp === true;
+            const next = {
+              hasEnabled: !!data.hasEnabled,
+              offer: data.offer,
+              statuses: data.statuses,
+            };
+            const nextDigest =
+              res.headers[STATE_DIGEST_HEADER] === '1' ? stateDigest(secret, data) : null;
+            const changed =
+              firstHandshake ||
+              this.#remoteRev === 0 ||
+              this.#remoteRev !== data.rev ||
+              this.#borrowerSessionMcp !== sessionMcp ||
+              (digest && nextDigest
+                ? digest !== nextDigest
+                : JSON.stringify(next) !== JSON.stringify(this.#cached));
+            this.#mode = 'borrower';
+            this.#handshakeAuthRetries = 0;
+            this.#remoteRev = data.rev;
+            this.#remoteDigest = nextDigest;
+            this.#borrowerSessionMcp = sessionMcp;
+            this.#cached = next;
+            if (firstHandshake) this.#flushPendingStreams();
+            if (changed) this.#emitChange();
           }
 
           this.#pollRestartRequested = false;

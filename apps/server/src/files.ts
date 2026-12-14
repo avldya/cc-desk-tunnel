@@ -67,8 +67,8 @@ const OPEN_IN_DATA = new Set(['native', 'home', 'workspace']);
 // own keys (the desktop's ssh-keys.mjs has the system's ssh-keygen make them instead). One it reads is kept.
 export function hostKey() {
   for (;;) {
-    const key = ssh2.utils.generateKeyPairSync('ed25519').private;
-    if (!(ssh2.utils.parseKey(key) instanceof Error)) return key;
+    const key = ssh2.utils.parseKey(ssh2.utils.generateKeyPairSync('ed25519').private);
+    if (!(key instanceof Error)) return key;
   }
 }
 
@@ -76,8 +76,8 @@ export class FileService {
   state?: FilesState;
   private dataDir: string;
   private options: FilesOptions;
-  private hostKey = hostKey();
-  private serverConfig = { hostKeys: [this.hostKey], algorithms: serverAlgorithms };
+  // Reuse the key already parsed for validation. Each attachment still has its own server and route.
+  private serverConfig = { hostKeys: [{ key: hostKey() }], algorithms: serverAlgorithms };
   private sftpServer?: string[];
   private landlock = false;
   // Found on the service's own PATH, and run isolated (-I): Python would otherwise run what the user's

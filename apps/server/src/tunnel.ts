@@ -1,16 +1,34 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync, renameSync, rmSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
 import type { AddressInfo, Server, Socket } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import http2 from 'node:http2';
 import type { ClientHttp2Session, ClientHttp2Stream } from 'node:http2';
+import { Duplex, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createWebSocketStream } from 'ws';
 import type { WebSocket } from 'ws';
-import { TUNNEL_TARGETS, TUNNEL_WINDOWS, forwardTarget } from '@cc-desk-tunnel/protocol';
+import {
+  TUNNEL_TARGETS,
+  TUNNEL_WINDOWS,
+  deviceHosts,
+  forwardTarget,
+} from '@cc-desk-tunnel/protocol';
 import type {
+  BgServiceSummary,
   DevicePlatform,
   ForwardOffer,
   DeviceShell,
@@ -21,7 +39,9 @@ import type {
 import { phrase, type Words } from '@cc-desk-tunnel/i18n';
 import { systemShell } from './device-terms.ts';
 import { textOf } from './errors.ts';
+import { bgCommand, bgSocket } from './bg-command.ts';
 import { forwardCommand, forwardSocket } from './forward-command.ts';
+import { replaceFile } from './replace-file.ts';
 
 export type TunnelOptions = {
   // How long an SSH connection waits for the device's carrier before it is dropped.
@@ -86,6 +106,7 @@ export function sessionSsh(
     0o700,
   );
   write(join(bin, 'forward'), forwardCommand(forwardSocket(dataDir), sessionId), 0o700);
+  write(join(bin, 'services'), bgCommand(bgSocket(dataDir), sessionId), 0o700);
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   for (const name of ['ssh', 'scp', 'sftp'])
     write(
@@ -114,33 +135,8 @@ function devicesScript(list: string, device = '') {
   return `#!/bin/sh\n# The user's computers online now and the host names that reach each, used as device's are.\ncat ${quote(list)} 2>/dev/null | awk -v me=${quote(device)} ${quote(program)}\n`;
 }
 
-// The host names of the user's computers online: `device-<its name>`, and that with each of its shells after it, as
-// `device` has. Where its name gives nothing to make one of, or it would be taken already, by `device` and its
-// shells' or by another computer's, the start of the computer's ID tells it apart.
-const SHELL_NAMES = ['pwsh', 'bash', 'zsh'];
-export function deviceHosts(devices: { id: string; name: string }[]) {
-  const taken = new Set(['device', ...SHELL_NAMES.map((shell) => `device-${shell}`)]);
-  const all = (name: string) => [name, ...SHELL_NAMES.map((shell) => `${name}-${shell}`)];
-  const hosts = new Map<string, string>();
-  for (const device of [...devices].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
-    const slug = device.name
-      .normalize('NFKD')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .slice(0, 24)
-      .replace(/^-+|-+$/g, '');
-    const tail = device.id.replaceAll('-', '').slice(0, 6);
-    let name = `device-${slug || tail}`;
-    if (
-      all(name).some((host) => taken.has(host)) ||
-      SHELL_NAMES.some((shell) => name.endsWith(`-${shell}`))
-    )
-      name = `device-${slug ? `${slug}-` : ''}${tail}`;
-    for (const host of all(name)) taken.add(host);
-    hosts.set(device.id, name);
-  }
-  return hosts;
-}
+// The host names, `deviceHosts`, are of the protocol: a window reads them in replies by the same rule.
+export { deviceHosts };
 export type OnlineDevice = {
   id: string;
   name: string;
@@ -148,9 +144,38 @@ export type OnlineDevice = {
   ready: boolean;
   door: Door;
 };
+// Sessions can change these files. Check the actual bytes, even after a successful write, and never
+// keep a link or a file with looser permissions. Bound the read by what we expect to find.
+function deviceFileMatches(path: string, text: string) {
+  try {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (
+      !stat?.isFile() ||
+      stat.nlink !== 1 ||
+      stat.size !== Buffer.byteLength(text) ||
+      (process.platform !== 'win32' &&
+        ((stat.mode & 0o7777) !== 0o600 || stat.uid !== process.geteuid?.()))
+    )
+      return false;
+    if (stat.size === 0) return true;
+    // On POSIX a link or a FIFO could take the file's place between lstat and open.
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    const fd = openSync(path, flags);
+    try {
+      const bytes = Buffer.allocUnsafe(stat.size + 1);
+      if (readSync(fd, bytes) !== stat.size) return false;
+      return bytes.subarray(0, stat.size).equals(Buffer.from(text));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 // What every session's `ssh` and `devices` read of the user's computers online: `hosts`, the configuration that
-// reaches each by its door under the names of `deviceHosts`, and `list`, a line for each. Rewritten whenever one
-// comes, goes or changes, so that neither a session's configuration nor its prompt changes with them.
+// reaches each by its door under the names of `deviceHosts`, and `list`, a line for each. Each is replaced only
+// as needed, so that neither a session's configuration nor its prompt changes with them.
 export function writeDevices(dataDir: string, devices: OnlineDevice[]) {
   const directory = join(dataDir, 'devices');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -177,9 +202,8 @@ export function writeDevices(dataDir: string, devices: OnlineDevice[]) {
     );
   }
   const write = (file: string, text: string) => {
-    const next = join(directory, `${file}.${randomBytes(6).toString('hex')}`);
-    writeFileSync(next, text, { mode: 0o600 });
-    renameSync(next, join(directory, file));
+    const path = join(directory, file);
+    if (!deviceFileMatches(path, text)) replaceFile(path, text);
   };
   write('hosts', config.join(''));
   write('list', list.map((line) => `${line}\n`).join(''));
@@ -339,6 +363,50 @@ export function sshConfig(
   };
 }
 
+// Before Node 24.22 (nodejs/node#65440), HTTP/2 stops reading its transport until each write
+// finishes. With two such peers, both TCP send buffers can fill and neither peer reads again.
+// Breaking the cycle at one end suffices. Let HTTP/2 keep reading once ws owns the bytes and
+// apply ws backpressure to CONNECT writers instead. Leave native flow control and FIN/RST alone.
+function carrierTransport(socket: WebSocket) {
+  const wire = createWebSocketStream(socket);
+  wire.on('error', () => socket.terminate());
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major !== 24 || minor >= 22) return { duplex: wire };
+
+  const streams = new Set<ClientHttp2Stream>();
+  let blocked = false;
+  wire.on('drain', () => {
+    blocked = false;
+    for (const stream of streams) stream.uncork();
+  });
+  const output = new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      // A single native write may contain data already admitted on every stream. Never
+      // acknowledge more than one connection window early, even for control-only traffic
+      // or a stream whose end() flushes its cork. No buffer is reserved for this limit.
+      const wait = wire.writableLength + chunk.length >= TUNNEL_WINDOWS.connection;
+      if (!wire.write(chunk, wait ? done : undefined) && !blocked) {
+        blocked = true;
+        for (const stream of streams) stream.cork();
+      }
+      if (!wait) done();
+    },
+    final(done) {
+      wire.end(done);
+    },
+  });
+  const duplex = Duplex.from({ readable: wire, writable: output });
+  duplex.on('error', () => socket.terminate());
+  return {
+    duplex,
+    track(stream: ClientHttp2Stream) {
+      streams.add(stream);
+      if (blocked) stream.cork();
+      stream.once('close', () => streams.delete(stream));
+    },
+  };
+}
+
 // One TCP connection joined to the CONNECT stream opened for it, as RFC 9113 §8.5 says: its bytes both ways, its
 // end (FIN) as the stream's end (END_STREAM) and the reverse, each way on its own, and a reset either way as a
 // reset (RST_STREAM, RST). The socket was accepted paused; nothing is read from it before the device answers that
@@ -392,12 +460,18 @@ export class Tunnel {
   shells: DeviceShell[] = ['pwsh'];
   // Enabled local MCP servers last reported by the device over `mcp.offer`.
   mcps: McpServerSummary[] = [];
+  // Client-held background services last reported by the device over `bg.offer`.
+  bg: BgServiceSummary[] = [];
   private secret = randomBytes(32).toString('base64url');
   private pairMs: number;
   private probe: NonNullable<TunnelOptions['probe']>;
   private listener?: Server;
   private binding?: Promise<void>;
-  private carrier?: { socket: WebSocket; session: ClientHttp2Session };
+  private carrier?: {
+    socket: WebSocket;
+    session: ClientHttp2Session;
+    track?: (stream: ClientHttp2Stream) => void;
+  };
   // Connections waiting for a carrier, with where they go, and those joined to a stream: SSH's, local MCP's,
   // and the user forwards' each keep an independent budget so none can crowd out another.
   private waiting = new Map<Socket, { timer: NodeJS.Timeout; target: string }>();
@@ -479,10 +553,12 @@ export class Tunnel {
     socket.once('close', () => open.delete(socket));
     let stream: ClientHttp2Stream;
     try {
-      stream = this.carrier!.session.request({
+      const carrier = this.carrier!;
+      stream = carrier.session.request({
         ':method': 'CONNECT',
         ':authority': target,
       });
+      carrier.track?.(stream);
     } catch {
       socket.destroy();
       return;
@@ -494,15 +570,14 @@ export class Tunnel {
   attachCarrier(socket: WebSocket) {
     if (this.controller.signal.aborted) return false;
     this.carrier?.socket.terminate();
-    const duplex = createWebSocketStream(socket);
-    duplex.on('error', () => socket.terminate());
+    const { duplex, track } = carrierTransport(socket);
     const session = http2.connect('http://device.invalid', {
       createConnection: () => duplex,
       settings: { initialWindowSize: TUNNEL_WINDOWS.stream, enablePush: false },
     });
     session.on('error', () => socket.terminate());
     session.once('connect', () => session.setLocalWindowSize(TUNNEL_WINDOWS.connection));
-    const carrier = { socket, session };
+    const carrier = { socket, session, track };
     this.carrier = carrier;
     // The service asks every connection for a sign of life, this one too, and ends it after two missed answers.
     socket.once('close', () => {
@@ -617,6 +692,7 @@ export class Tunnel {
       for (const { listener } of this.forwards.values()) listener.close();
       this.forwards.clear();
       this.mcps = [];
+      this.bg = [];
       for (const socket of this.waiting.keys()) socket.destroy();
       for (const socket of this.streams) socket.destroy();
       for (const socket of this.mcpStreams) socket.destroy();
@@ -822,6 +898,10 @@ export class Door {
   // The device's enabled local MCP servers, as reported by the tunnel it uses.
   mcps(): McpServerSummary[] {
     return this.tunnel?.mcps ?? [];
+  }
+  // Whether a carrier is in use, through which ACP session MCP routes reach the local hub.
+  get sessionMcp() {
+    return Boolean(this.tunnel);
   }
   // Whether a command reaches the device now, rather than waiting for it to come back.
   get ready() {

@@ -67,6 +67,35 @@ test('a connection is made for a service, and goes by its name or else its addre
   assert.equal(connections.owner(base, 'wss://example.com/team-c/ws'), null);
 });
 
+test('a connection keeps what its service calls itself, and goes by that name where the user gave none', (context) => {
+  const base = profile(context);
+  const id = signedIn(base, 'wss://example.com/ws');
+  assert.equal(connections.labelOf(base, { id, name: '' }), 'example.com/ws');
+  connections.saveIdentity(base, id, { name: 'M2-开发', color: 'green', mark: '🌿' });
+  assert.deepEqual(connections.identityOf(base, id), {
+    name: 'M2-开发',
+    color: 'green',
+    mark: '🌿',
+  });
+  assert.equal(connections.labelOf(base, { id, name: '' }), 'M2-开发');
+  assert.deepEqual(connections.accounts(base)[0].identity, {
+    name: 'M2-开发',
+    color: 'green',
+    mark: '🌿',
+  });
+  // The user's own name for it comes first.
+  connections.rename(base, id, '公司');
+  assert.equal(connections.labelOf(base, connections.list(base)[0]), '公司');
+  // What another version wrote that this one cannot read is no identity.
+  writeFileSync(
+    join(connections.directory(base, id), 'identity.json'),
+    '{"name":"x","color":"teal"}',
+  );
+  assert.equal(connections.identityOf(base, id), undefined);
+  connections.saveIdentity(base, id, null);
+  assert.equal(existsSync(join(connections.directory(base, id), 'identity.json')), false);
+});
+
 test('the services signed in to, the latest first, and the one that signs in by itself', (context) => {
   const base = profile(context);
   const main = signedIn(base, 'wss://main/ws', { usedAt: 1 });
@@ -131,12 +160,91 @@ test('a connection is removed with its profile, unless its window is open', (con
   assert.equal(connections.running(base, id), false);
   connections.setAutoLogin(base, id, true);
   mkdirSync(join(base, 'Partitions', id, 'IndexedDB'), { recursive: true });
+  mkdirSync(join(base, 'Partitions', `browser-${id}`, 'Network'), { recursive: true });
   connections.remove(base, id);
   assert.equal(existsSync(connections.directory(base, id)), false);
   assert.equal(existsSync(join(base, 'Partitions', id)), false);
+  assert.equal(existsSync(join(base, 'Partitions', `browser-${id}`)), false);
   assert.deepEqual(connections.list(base), []);
   assert.equal(connections.autoLogin(base), null);
   assert.throws(() => connections.remove(base, id), told(/不存在/));
+});
+
+test('a shared snapshot uses the current service identity for the list and busy folders', (t) => {
+  const base = profile(t);
+  const id = signedIn(base, 'wss://peer/ws', { token: 'private' });
+  const runs = [{ id: 's1', folder: '/work' }];
+  connections.mark(base, id, true, runs);
+  const poll = () => connections.connectionSnapshot(base, 'other000');
+  const identity = { name: 'Peer', color: 'green', mark: 'P' };
+  connections.saveIdentity(base, id, identity);
+  assert.deepEqual(poll(), {
+    connections: [{ id, name: '', label: 'Peer', identity }],
+    busy: [{ name: 'Peer', runs }],
+  });
+
+  connections.rename(base, id, 'Alias');
+  const changed = { name: 'Renamed', color: 'blue' };
+  connections.saveIdentity(base, id, changed);
+  assert.deepEqual(poll(), {
+    connections: [{ id, name: 'Alias', label: 'Alias', identity: changed }],
+    busy: [{ name: 'Alias', runs }],
+  });
+  connections.rename(base, id, '');
+  connections.saveIdentity(base, id, null);
+  assert.deepEqual(poll(), {
+    connections: [{ id, name: '', label: 'peer/ws' }],
+    busy: [{ name: 'peer/ws', runs }],
+  });
+});
+
+test('a shared snapshot checks each peer on every poll and pairs its runs with the checked PID', (t) => {
+  const base = profile(t);
+  const self = signedIn(base, 'wss://self/ws');
+  const peer = signedIn(base, 'wss://peer/ws', { token: 'private' });
+  const run = { id: 's1', folder: '/work' };
+  connections.mark(base, self, true, [run]);
+  connections.mark(base, peer, true, [run, { id: 2, folder: '/bad' }]);
+
+  let alive = true;
+  const check = t.mock.method(process, 'kill', () => {
+    if (!alive) throw new Error('ESRCH');
+    return true;
+  });
+  const poll = () => connections.connectionSnapshot(base, self);
+  assert.deepEqual(poll(), {
+    connections: [
+      { id: self, name: '', label: 'self/ws' },
+      { id: peer, name: '', label: 'peer/ws' },
+    ],
+    busy: [{ name: 'peer/ws', runs: [run] }],
+  });
+  alive = false;
+  assert.deepEqual(poll().busy, []);
+  assert.deepEqual(
+    check.mock.calls.map((call) => call.arguments),
+    [
+      [process.pid, 0],
+      [process.pid, 0],
+    ],
+  );
+
+  alive = true;
+  const instance = join(connections.directory(base, peer), 'instance.json');
+  writeFileSync(instance, '{');
+  assert.deepEqual(poll().busy, []);
+  connections.writeSettings(base, peer, { login: { url: 'wss://next/ws' } });
+  connections.mark(base, peer, true, [run]);
+  // Another window replaces the file just as we finish checking the PID.
+  check.mock.mockImplementationOnce(() => {
+    connections.mark(base, peer, true, [{ ...run, id: 's2' }]);
+    return true;
+  });
+  assert.deepEqual(poll().busy, [{ name: 'next/ws', runs: [run] }]);
+  connections.rename(base, peer, 'renamed');
+  assert.deepEqual(poll().busy, [{ name: 'renamed', runs: [{ ...run, id: 's2' }] }]);
+  connections.mark(base, peer, false);
+  assert.deepEqual(poll().busy, []);
 });
 
 test('what sign-in windows, unfinished connections and connections gone leave goes, once their windows have', (context) => {
@@ -153,13 +261,16 @@ test('what sign-in windows, unfinished connections and connections gone leave go
   const trying = connections.create(base, { url: 'wss://slow/ws' });
   const now = Date.now();
   connections.writeSettings(base, tried, { pending: now - 200_000 });
-  // The storage of a connection's window goes with the connection.
+  // The window and its built-in browser each have their own partition.
   for (const id of [kept, tried, 'away0000'])
-    mkdirSync(join(base, 'Partitions', id, 'Local Storage'), { recursive: true });
+    for (const name of [id, `browser-${id}`])
+      mkdirSync(join(base, 'Partitions', name, 'Local Storage'), { recursive: true });
   connections.tidy(base, now);
-  assert.ok(existsSync(join(base, 'Partitions', kept)));
-  assert.ok(!existsSync(join(base, 'Partitions', tried)));
-  assert.ok(!existsSync(join(base, 'Partitions', 'away0000')));
+  for (const prefix of ['', 'browser-']) {
+    assert.ok(existsSync(join(base, 'Partitions', prefix + kept)));
+    assert.ok(!existsSync(join(base, 'Partitions', prefix + tried)));
+    assert.ok(!existsSync(join(base, 'Partitions', prefix + 'away0000')));
+  }
   assert.ok(existsSync(open));
   assert.ok(!existsSync(gone));
   // One made a moment ago may not have started yet.
@@ -181,6 +292,7 @@ test('an earlier version’s first connection moves to a directory of its own, w
     JSON.stringify({
       deviceId: 'd',
       closeToTray: false,
+      allowBackgroundServices: false,
       workspaceRoots: ['D:\\work'],
       login: { url: 'wss://main/ws', token: 'secret', autoLogin: true },
       window: { maximized: true },
@@ -211,6 +323,7 @@ test('an earlier version’s first connection moves to a directory of its own, w
   assert.deepEqual(read(join(base, 'settings.json')), {
     deviceId: 'd',
     closeToTray: false,
+    allowBackgroundServices: false,
     workspaceRoots: ['D:\\work'],
   });
   assert.deepEqual(read(join(own, 'settings.json')), {

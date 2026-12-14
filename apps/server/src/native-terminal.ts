@@ -2,7 +2,7 @@ import { spawn as spawnPty } from 'node-pty';
 import type { IPty } from 'node-pty';
 import type { Session, TerminalActivity } from '@cc-desk-tunnel/protocol';
 import type { ClaudeOptions } from './claude.ts';
-import { cliDefaults, sshPath } from './claude.ts';
+import { cliDefaults, givenTitle, sshPath } from './claude.ts';
 import { DomainError } from './errors.ts';
 import { phrase } from '@cc-desk-tunnel/i18n';
 import { sessionPrompt } from './session-prompt.ts';
@@ -70,22 +70,33 @@ export function terminalArguments(
     mcpConfigPath,
     mcpPrompt,
     execution,
+    memoryShared,
   }: {
     resume: boolean;
     settingsPath: string;
     mcpConfigPath?: string;
     mcpPrompt?: SessionMcpPrompt;
     execution?: Execution;
+    // The memory the settings name is shared with other projects (see `SessionStore.memoryOf`).
+    memoryShared?: boolean;
   },
 ) {
   return [
     resume ? '--resume' : '--session-id',
     session.id,
+    // A session the user named before its first run starts by that name (see `givenTitle`).
+    ...(!resume && givenTitle(session) ? [`--name=${session.title}`] : []),
     '--permission-mode',
     session.permissionMode === 'default' ? 'manual' : session.permissionMode,
     '--append-system-prompt',
-    sessionPrompt(session.projectPath, session.id, execution, options.help, mcpPrompt),
-    ...(options.help ? ['--add-dir', options.help] : []),
+    sessionPrompt(
+      session.projectPath,
+      session.id,
+      execution,
+      options.help,
+      mcpPrompt,
+      memoryShared,
+    ),
     ...((session.model ?? options.model) ? ['--model', session.model ?? options.model!] : []),
     ...(session.effort ? ['--effort', session.effort] : []),
     '--settings',
@@ -104,6 +115,9 @@ const RESET =
 // gathers its output the same way.
 const GATHER_MS = 5;
 const GATHER_LIMIT = 16384;
+const PAUSE_BYTES = 128 * 1024;
+const RESUME_BYTES = 32 * 1024;
+const ACK_IDLE_MS = 30_000;
 // Keyboard modes a CLI may switch on that the screen model does not keep: the kitty keyboard protocol and xterm's
 // modifyOtherKeys.
 const KEYBOARD = /\x1b\[>(\d+)u|\x1b\[<\d*u|\x1b\[>4;(\d+)m/g;
@@ -156,7 +170,9 @@ export class NativeTerminal {
   private resolveClosed!: () => void;
   private killTimer?: ReturnType<typeof setTimeout>;
   private ackTimer?: ReturnType<typeof setTimeout>;
+  private finishExit?: () => void;
   private gathered = '';
+  private flushing = false;
   private gatherTimer?: ReturnType<typeof setTimeout>;
   private cols: number;
   private rows: number;
@@ -229,23 +245,30 @@ export class NativeTerminal {
       else if (this.attached) this.gather(text);
     });
     this.process.onExit(({ exitCode }) => {
-      this.flush();
       this.exited = true;
       this.cancelSnapshot?.();
+      this.cancelSnapshot = undefined;
+      this.pending = undefined;
       if (process.platform === 'linux') {
         try {
           process.kill(-this.process.pid, 'SIGKILL');
         } catch {}
       }
       clearTimeout(this.killTimer);
-      clearTimeout(this.ackTimer);
       for (const finish of this.promptReads) finish();
       this.screen?.dispose();
       // What the end leads to may take a while, such as recording what the terminal added; closing waits for it.
-      void Promise.resolve()
-        .then(() => exit(exitCode))
-        .catch(() => {})
-        .finally(() => this.resolveClosed());
+      this.finishExit = () => {
+        this.finishExit = undefined;
+        this.paused = false;
+        clearTimeout(this.ackTimer);
+        void Promise.resolve()
+          .then(() => exit(exitCode))
+          .catch(() => {})
+          .finally(() => this.resolveClosed());
+      };
+      // A final PTY read can itself span several windows. Queue terminal.closed after its last frame.
+      this.flush();
     });
   }
   // Answers the CLI's question of OSC 7501 and reads its reports, a report cut at a chunk's end with the next chunk.
@@ -270,36 +293,54 @@ export class NativeTerminal {
   }
   private gather(text: string) {
     this.gathered += text;
+    if (this.paused) return;
     if (this.gathered.length >= GATHER_LIMIT) this.flush();
     else this.gatherTimer ??= setTimeout(() => this.flush(), GATHER_MS);
   }
+  private waitForAck() {
+    clearTimeout(this.ackTimer);
+    this.ackTimer = setTimeout(() => {
+      this.detach();
+      // Report an undelivered tail even if the child has just exited. The owner
+      // must see a stalled terminal before the exit continuation runs.
+      if (this.screen) this.detached?.();
+      else if (!this.exited && !this.closing) void this.close();
+    }, ACK_IDLE_MS);
+  }
   private flush() {
+    if (this.flushing) return;
     clearTimeout(this.gatherTimer);
     this.gatherTimer = undefined;
-    const text = this.gathered;
-    this.gathered = '';
-    if (text) this.send(text);
-  }
-  private send(text: string) {
-    // UTF-16 boundaries stay intact, while each frame is well below the control-frame limit.
-    for (let offset = 0; offset < text.length;) {
-      let end = Math.min(offset + 16384, text.length);
-      const last = text.charCodeAt(end - 1);
-      if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
-      const chunk = text.slice(offset, end);
-      const bytes = Buffer.byteLength(chunk, 'utf8');
-      this.outstanding += bytes;
-      this.data(chunk, bytes);
-      offset = end;
+    // A PTY read or a restored screen can exceed the entire window. Keep its unsent suffix
+    // ahead of any later output, and never charge a partial UTF-8 character to a frame.
+    this.flushing = true;
+    try {
+      while (this.gathered) {
+        const text = this.gathered;
+        let end = Math.min(GATHER_LIMIT, text.length);
+        const last = text.charCodeAt(end - 1);
+        if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+        const chunk = text.slice(0, end);
+        const bytes = Buffer.byteLength(chunk, 'utf8');
+        if (this.outstanding + bytes > PAUSE_BYTES) break;
+        this.gathered = text.slice(end);
+        this.outstanding += bytes;
+        this.data(chunk, bytes);
+      }
+    } finally {
+      this.flushing = false;
     }
-    if (this.outstanding >= 128 * 1024 && !this.paused) {
-      this.paused = true;
-      this.process.pause();
-      this.ackTimer = setTimeout(() => {
-        if (!this.screen) return void this.close();
-        this.detach();
-        this.detached?.();
-      }, 30000);
+    if (this.exited && !this.gathered) this.finishExit?.();
+    else if (this.gathered || this.outstanding >= PAUSE_BYTES) {
+      if (!this.paused) {
+        this.paused = true;
+        this.waitForAck();
+        if (!this.exited && !this.closing) this.process.pause();
+      }
+    } else if (this.paused) {
+      this.paused = false;
+      clearTimeout(this.ackTimer);
+      if (!this.closing && !this.exited) this.process.resume();
     }
   }
   // The CLI runs on unwatched: its output only updates the screen model.
@@ -313,10 +354,11 @@ export class NativeTerminal {
     this.gathered = '';
     this.outstanding = 0;
     clearTimeout(this.ackTimer);
-    if (this.paused && !this.closing && !this.exited) {
+    if (this.paused) {
       this.paused = false;
-      this.process.resume();
+      if (!this.closing && !this.exited) this.process.resume();
     }
+    this.finishExit?.();
   }
   // Shows the terminal to a client at its size: the current screen, drawn on a cleared one, then the live output.
   async attach(cols: number, rows: number) {
@@ -326,13 +368,29 @@ export class NativeTerminal {
     this.resize(cols, rows);
     const later: string[] = [];
     this.pending = later;
-    // Everything written before this point is in the screen when the callback runs.
-    await new Promise<void>((resolve) => {
+    const keyboard =
+      (this.kitty ? `\x1b[>${this.kitty}u` : '') +
+      (this.otherKeys ? `\x1b[>4;${this.otherKeys}m` : '');
+    // Capture inside the write callback. Before an await continuation runs, xterm can
+    // already have parsed the writes in 'later', which would replay them twice.
+    await new Promise<void>((resolve, reject) => {
       this.cancelSnapshot = resolve;
-      screen.write('', resolve);
+      screen.write('', () => {
+        if (this.pending !== later || this.exited || this.closing) return resolve();
+        this.cancelSnapshot = undefined;
+        this.pending = undefined;
+        try {
+          this.gathered = this.snapshot(screen, keyboard) + later.join('');
+          this.attached = true;
+          this.flush();
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      });
     });
-    if (this.pending !== later || this.exited || this.closing) return;
-    this.cancelSnapshot = undefined;
+  }
+  private snapshot(screen: InstanceType<typeof headless.Terminal>, keyboard: string) {
     const core = (
       screen as unknown as {
         _core?: {
@@ -341,18 +399,15 @@ export class NativeTerminal {
         };
       }
     )._core;
-    const snapshot =
+    return (
       RESET +
       this.serializer!.serialize({ scrollback: 1000 }) +
       (core?.coreMouseService?.activeEncoding === 'SGR' ? '\x1b[?1006h' : '') +
-      (this.kitty ? `\x1b[>${this.kitty}u` : '') +
-      (this.otherKeys ? `\x1b[>4;${this.otherKeys}m` : '') +
+      keyboard +
       (core?.coreService?.isCursorHidden ? '\x1b[?25l' : '') +
       // A window that showed something else meanwhile, such as that it was reconnecting, is named again.
-      (this.title === undefined ? '' : `\x1b]0;${this.title}\x07`);
-    this.pending = undefined;
-    this.attached = true;
-    this.send(snapshot + later.join(''));
+      (this.title === undefined ? '' : `\x1b]0;${this.title}\x07`)
+    );
   }
   write(text: string) {
     if (!this.exited && !this.closing) this.process.write(text);
@@ -374,7 +429,11 @@ export class NativeTerminal {
       if (this.screen && (await this.atPrompt()) === false)
         throw new DomainError('terminal_unready', phrase('service:terminal.unready'));
       writable();
-      const clean = text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+      // A leading ! switches the CLI to shell mode. Check after removing control characters.
+      const clean = text
+        .replace(/\r\n?/g, '\n')
+        .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+        .replace(/^!/, ' !');
       this.write(/[\n\t]/.test(clean) || clean.length > 200 ? `\x1b[200~${clean}\x1b[201~` : clean);
       await new Promise((resolve) => setTimeout(resolve, 150));
       writable();
@@ -387,10 +446,11 @@ export class NativeTerminal {
     this.submission = submit.catch(() => {});
     return submit;
   }
-  // Whether the CLI shows its prompt, empty, so that what is entered goes to it, as CLI 2.1.321 draws it: the input
-  // between two rules across the screen, its first line begun with ❯ and nothing typed, a dimmed hint aside. A menu,
-  // a picker, a search, the transcript or the shell's ! take the prompt's place, and what is entered goes to them:
-  // the model picker sets the model on Enter. The CLI does not report these. Without a screen model it is not known.
+  // Whether the CLI shows its prompt, empty, so that what is entered goes to it, as CLI 2.1.346 draws it: the input
+  // between two rules across the screen, the session's name at the right of the upper one if it has a name, its first
+  // line begun with ❯ and nothing typed, a dimmed hint aside. A menu, a picker, a search, the transcript or the shell's
+  // ! take the prompt's place, and what is entered goes to them: the model picker sets the model on Enter. The CLI
+  // does not report these. Without a screen model it is not known.
   async atPrompt(requireEmpty = true): Promise<boolean | undefined> {
     const screen = this.screen;
     if (!screen || this.exited || this.closing) return undefined;
@@ -416,7 +476,7 @@ export class NativeTerminal {
       lines.push(text.trimEnd());
     }
     const rules = lines.flatMap((line, at) =>
-      line.length >= screen.cols / 2 && /^─+$/.test(line) ? [at] : [],
+      line.length >= screen.cols / 2 && /^─+(?: .+ ─+)?$/.test(line) ? [at] : [],
     );
     const [top, bottom] = rules.slice(-2);
     if (top === undefined || bottom === undefined || bottom - top < 2) return false;
@@ -436,20 +496,20 @@ export class NativeTerminal {
   }
   acknowledge(bytes: number) {
     // After a detach, acknowledgments of what was sent before it may still arrive; they count for nothing.
-    if (bytes > this.outstanding && !this.screen)
+    if (bytes > this.outstanding && this.screen) return;
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > this.outstanding)
       throw new Error('Invalid terminal acknowledgment');
-    this.outstanding = Math.max(0, this.outstanding - bytes);
-    if (this.paused && this.outstanding < 32 * 1024 && !this.closing) {
-      this.paused = false;
-      clearTimeout(this.ackTimer);
-      this.process.resume();
+    this.outstanding -= bytes;
+    if (this.paused) {
+      this.waitForAck();
+      if (this.outstanding < RESUME_BYTES) this.flush();
     }
   }
   close() {
     if (this.exited || this.closing) return this.closed;
     this.flush();
     this.closing = true;
-    clearTimeout(this.ackTimer);
+    if (!this.gathered) clearTimeout(this.ackTimer);
     if (this.paused) this.process.resume();
     // forkpty starts a separate process group; clean descendants as well as the foreground CLI.
     try {

@@ -15,6 +15,7 @@ import {
   parseTasks,
   taskMessage,
 } from '../src/schedules.ts';
+import { decideNotice } from '../src/notifications.ts';
 
 function fixture(t) {
   const Original = globalThis.WebSocket;
@@ -141,6 +142,7 @@ test('history parts preserve the snapshot boundary while live output continues a
     runId: recorded.runId,
     payload: { type: 'text.delta', messageId: randomUUID(), text: '开始' },
   };
+  const queue = { paused: true, items: [{ id: randomUUID(), text: 'new' }] };
   const page = [
     {
       type: 'session.snapshot',
@@ -152,6 +154,7 @@ test('history parts preserve the snapshot boundary while live output continues a
       lastSequence: 1,
       hasEarlier: false,
     },
+    { type: 'session.queue', sessionId: session.id, queue: { paused: false, items: [] } },
     fragment,
   ];
   const text = JSON.stringify(page);
@@ -163,9 +166,11 @@ test('history parts preserve the snapshot boundary while live output continues a
     last: false,
   });
   socket.message({ ...fragment, payload: { ...fragment.payload, text: '继续' } });
+  socket.message({ type: 'session.queue', sessionId: session.id, queue });
   t.mock.timers.tick(20000);
   assert.equal(client.state.history[session.id].loading, true);
   assert.equal(client.state.live[session.id], undefined);
+  assert.equal(client.state.queues[session.id], undefined);
   socket.message({
     type: 'session.history.part',
     requestId: request.requestId,
@@ -185,6 +190,7 @@ test('history parts preserve the snapshot boundary while live output continues a
   socket.message({ type: 'response', requestId: request.requestId, ok: true });
   t.mock.timers.tick(32);
   assert.deepEqual(client.state.events[session.id], [recorded]);
+  assert.deepEqual(client.state.queues[session.id], queue);
   assert.equal(client.state.live[session.id].payload.text, '开始继续');
   assert.equal(client.state.history[session.id].loading, false);
   assert.equal(socket.sent.filter((message) => message.type === 'session.history.next').length, 3);
@@ -403,6 +409,66 @@ test('output still arriving is kept apart from the history until the event that 
   assert.equal(client.state.live[session.id].payload.text, '下一段，接着');
   socket.message({ type: 'session.deleted', sessionId: session.id });
   assert.equal(client.state.live[session.id], undefined);
+});
+
+test('a split earlier page cannot rewind a live queue update in the directory', async (t) => {
+  const { client, socket, sessions, snapshot } = fixture(t);
+  const [session] = sessions;
+  const sessionId = session.id;
+  client.select(sessionId);
+  snapshot(session, [event(sessionId, 2)], { hasEarlier: true });
+  const loading = client.loadEarlier(sessionId);
+  const { requestId } = socket.sent.at(-1);
+  const part = { type: 'session.history.part', requestId, sessionId };
+  const page = JSON.stringify([
+    {
+      type: 'session.snapshot',
+      requestId,
+      session,
+      events: [event(sessionId, 1)],
+      mode: 'prepend',
+      firstSequence: 1,
+      lastSequence: 1,
+      hasEarlier: false,
+    },
+  ]);
+  socket.message({ ...part, data: page.slice(0, 80), last: false });
+  const queued = { count: 1, paused: true };
+  const queue = { paused: true, items: [{ id: randomUUID(), text: 'new' }] };
+  socket.message({ type: 'session.updated', session: { ...session, queued } });
+  socket.message({ type: 'session.queue', sessionId, queue });
+  const directory = client.state.sessions;
+  assert.deepEqual(directory.find((s) => s.id === sessionId).queued, queued);
+  socket.message({ ...part, data: page.slice(80), last: true });
+  await loading;
+  assert.equal(client.state.sessions, directory);
+  assert.deepEqual(client.state.queues[sessionId], queue);
+  assert.deepEqual(
+    client.state.events[sessionId].map((e) => e.sequence),
+    [1, 2],
+  );
+});
+
+test('a full directory refresh drops queued messages of sessions removed while offline', (t) => {
+  const { client, socket, sessions } = fixture(t);
+  const sessionId = sessions[0].id;
+  const queue = { paused: false, items: [{ id: randomUUID(), text: 'offline' }] };
+  socket.message({ type: 'session.queue', sessionId, queue });
+  assert.deepEqual(client.state.queues[sessionId], queue);
+  socket.close();
+  client.retryNow();
+  client.socket.message({
+    type: 'ready',
+    protocolVersion: PROTOCOL_VERSION,
+    serverDeviceId: client.state.serverDeviceId,
+    version: '0.0.1',
+    connectionId: randomUUID(),
+    adapter: 'simulation',
+    projects: [],
+    sessions: sessions.slice(1),
+  });
+  assert.equal(client.state.status, 'connected');
+  assert.deepEqual(client.state.queues, {});
 });
 
 test('earlier pages prepend in one batch while preserving the newest reconnect cursor', async (t) => {
@@ -868,4 +934,99 @@ test('a remote connection that breaks is made again through a new bridge, and on
   client.disconnect();
   assert.equal(sockets[4].sent.at(-1).type, 'leave');
   assert.equal(bridges, 5);
+});
+
+test('ProxyClient exposes devices[].bg, fetches bg.log as read-only data, and decideNotice preserves external bg failures even when viewing the session', async (t) => {
+  const { client, socket, sessions } = fixture(t);
+  const deviceId = randomUUID();
+  const now = new Date().toISOString();
+
+  socket.message({
+    type: 'devices',
+    devices: [
+      {
+        id: deviceId,
+        name: 'Workstation',
+        ready: true,
+        bg: [
+          {
+            name: 'dev-web',
+            command: 'npm run dev',
+            shell: 'pwsh',
+            cwd: 'D:\\work\\app',
+            session: { id: sessions[0].id, title: sessions[0].title },
+            state: 'running',
+            pid: 3001,
+            startedAt: now,
+            endedAt: null,
+            exitCode: null,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(client.state.devices[0]?.bg?.[0]?.name, 'dev-web');
+
+  const logPromise = client.fetch({ type: 'bg.log', deviceId, name: 'dev-web', tail: 50 });
+  const sentLog = socket.sent.at(-1);
+  assert.equal(sentLog.type, 'bg.log');
+  assert.equal(sentLog.tail, 50);
+  socket.message({
+    type: 'bg.log',
+    requestId: sentLog.requestId,
+    deviceId,
+    name: 'dev-web',
+    content: 'listening on :5173\n',
+    truncated: false,
+  });
+  socket.message({ type: 'response', requestId: sentLog.requestId, ok: true });
+  const logReply = await logPromise;
+  assert.equal(logReply.content, 'listening on :5173\n');
+  assert.equal(new RequestInterruptedError('bg.log').readOnly, true);
+  assert.equal(new RequestInterruptedError('bg.stop').readOnly, false);
+
+  const stopPromise = client.request({ type: 'bg.stop', deviceId, name: 'dev-web' });
+  const sentStop = socket.sent.at(-1);
+  assert.equal(sentStop.type, 'bg.stop');
+  socket.message({ type: 'response', requestId: sentStop.requestId, ok: true });
+  assert.equal((await stopPromise).ok, true);
+
+  const notifyPrefs = {
+    enabled: true,
+    sound: true,
+    done: true,
+    failed: true,
+    approval: true,
+    question: true,
+    schedule: true,
+    connection: true,
+    quietDevices: [],
+  };
+  // Normal chat failure while viewing the session is dropped (shown inline in transcript).
+  assert.equal(
+    decideNotice({ kind: 'failed', sessionId: sessions[0].id }, notifyPrefs, sessions, {
+      away: false,
+      viewing: sessions[0].id,
+    }),
+    'drop',
+  );
+  // External background service crash is kept even while viewing the session, unless muted.
+  assert.equal(
+    decideNotice(
+      { kind: 'failed', sessionId: sessions[0].id, external: true },
+      notifyPrefs,
+      sessions,
+      { away: false, viewing: sessions[0].id },
+    ),
+    'notify',
+  );
+  assert.equal(
+    decideNotice(
+      { kind: 'failed', sessionId: sessions[0].id, external: true },
+      notifyPrefs,
+      [{ ...sessions[0], muted: true }],
+      { away: false, viewing: sessions[0].id },
+    ),
+    'drop',
+  );
 });

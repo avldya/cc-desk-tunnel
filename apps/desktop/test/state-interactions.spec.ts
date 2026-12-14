@@ -44,9 +44,7 @@ test('a reload finishing after a newer edit keeps the text and its original base
   await expect(box).toHaveValue('local');
 });
 
-test('the same file path on a different device keeps the new preview when an old read completes', async ({
-  page,
-}) => {
+async function mountFilePanel(page: import('@playwright/test').Page) {
   await page.goto('/');
   await page.evaluate(async () => {
     const rp = '/node_modules/.vite/deps/react.js',
@@ -85,7 +83,7 @@ test('the same file path on a different device keeps the new preview when an old
     const host = document.createElement('div');
     document.body.replaceChildren(host);
     const root = createRoot(host);
-    const render = (id: string, at: number) =>
+    const render = (id: string, at: number, path = '/tmp/sample.txt') =>
       root.render(
         React.createElement(Panel, {
           places,
@@ -97,23 +95,90 @@ test('the same file path on a different device keeps the new preview when an old
           close: () => {},
           noticeKey: 'test',
           project: null,
-          request: { place: id, path: '/tmp/sample.txt', at },
+          request: { place: id, path, at },
           aliasOf: () => undefined,
         }),
       );
-    Object.assign(window, { switchFileDevice: () => render('device', 2) });
+    Object.assign(window, {
+      switchFileDevice: () => render('device', 2),
+      followSlowLink: () => {
+        window.desktop!.files.stat = async () =>
+          new Promise((resolve) =>
+            Object.assign(window, {
+              finishStat: () => resolve({ kind: 'file', size: 8, mtime: 0 }),
+            }),
+          );
+        window.desktop!.files.read = async (_place, path) => result(path);
+        render('local', 3, '/tmp/earlier.txt');
+      },
+    });
     render('local', 1);
   });
   await expect(page.locator('body')).toHaveAttribute('data-local-read', 'yes');
+}
+
+test('the same file path on a different device keeps the new preview when an old read completes', async ({
+  page,
+}) => {
+  await mountFilePanel(page);
   await page.evaluate(() =>
     (window as unknown as { switchFileDevice: () => void }).switchFileDevice(),
   );
-  await expect(page.locator('.file-code')).toContainText('current preview');
+  await expect(page.locator('.file-places [aria-selected="true"]')).toHaveText('There');
+  const preview = page.locator('.file-preview .file-code .cm-content');
+  await expect(preview).toContainText('current preview');
   await page.evaluate(async () => {
     (window as unknown as { finishOldRead: () => void }).finishOldRead();
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   });
-  await expect(page.locator('.file-code')).toContainText('current preview');
+  await expect(preview).toContainText('current preview');
+  await expect(preview).not.toContainText('stale preview');
+});
+
+test('a file chosen in the list supersedes a link still waiting for its path', async ({ page }) => {
+  await mountFilePanel(page);
+  await page.evaluate(() => (window as unknown as { followSlowLink: () => void }).followSlowLink());
+  await page.waitForFunction(() => 'finishStat' in window);
+  await page.locator('.file-list tbody').getByText('sample.txt').click();
+  const preview = page.locator('.file-preview .file-code .cm-content');
+  await expect(preview).toContainText('/tmp/sample.txt');
+  await page.evaluate(async () => {
+    (window as unknown as { finishStat: () => void }).finishStat();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+  await expect(preview).toContainText('/tmp/sample.txt');
+  await expect(page.locator('.file-tab')).toHaveCount(1);
+});
+
+test('an older directory refresh cannot replace a newer listing in the same place', async ({
+  page,
+}) => {
+  await mountFilePanel(page);
+  const list = page.locator('.file-list tbody');
+  await expect(list).toContainText('sample.txt');
+  await page.evaluate(() => {
+    let first = true;
+    window.desktop!.files.list = async () => {
+      const entry = { name: 'new.txt', kind: 'file' as const, size: 8, mtime: 0 };
+      if (!first) return [entry];
+      first = false;
+      return new Promise((resolve) =>
+        Object.assign(window, {
+          finishOldList: () => resolve([{ ...entry, name: 'old.txt' }]),
+        }),
+      );
+    };
+  });
+  const refresh = page.locator('.file-panel-head').getByRole('button', { name: '刷新' });
+  await refresh.click();
+  await refresh.click();
+  await expect(list).toContainText('new.txt');
+  await page.evaluate(async () => {
+    (window as unknown as { finishOldList: () => void }).finishOldList();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+  await expect(list).toContainText('new.txt');
+  await expect(list).not.toContainText('old.txt');
 });
 
 test('a clear before draft hydration and an edit during send both survive old completions', async ({
@@ -149,12 +214,25 @@ test('a clear before draft hydration and an edit during send both survive old co
         null,
         React.createElement('output', null, JSON.stringify(drafts)),
         button('Clear', () => edit('a', '')),
-        button('Read', () => finish({ a: 'old', b: 'other' })),
+        button('Read', () => finish({ a: 'old', b: 'other', c: 'saved', d: 'early', e: 'late' })),
+        button('Append before read', () => {
+          const append = (current: string) => current + ' reference';
+          edit('c', append);
+          edit('c', (current: string) => current + ' withdrawn');
+          edit('d', append);
+          clearOnSuccess('d')();
+          edit('e', append);
+          ack = clearOnSuccess('e');
+        }),
         button('Type', () => edit('a', 'next')),
         button('Send', () => {
           ack = clearOnSuccess('a');
         }),
         button('Edit again', () => edit('a', 'new')),
+        button('Withdraw twice', () => {
+          edit('a', (current: string) => current + ' first');
+          edit('a', (current: string) => current + ' second');
+        }),
         button('Acknowledge', () => ack()),
       );
     }
@@ -164,12 +242,24 @@ test('a clear before draft hydration and an edit during send both survive old co
   });
   const click = (name: string) => page.getByRole('button', { name, exact: true }).click();
   await click('Clear');
+  await click('Append before read');
   await click('Read');
-  await expect(page.locator('output')).toHaveText('{"b":"other"}');
+  await expect(page.locator('output')).toHaveText(
+    '{"b":"other","c":"saved reference withdrawn","d":"early","e":"late reference"}',
+  );
+  await click('Acknowledge');
+  await expect(page.locator('output')).toHaveText(
+    '{"b":"other","c":"saved reference withdrawn","d":"early","e":"late"}',
+  );
   await click('Type');
   await click('Send');
   await click('Edit again');
   await click('Acknowledge');
   await expect(page.locator('output')).toContainText('"a":"new"');
   await expect(page.locator('body')).toHaveAttribute('data-drafts', /"a":"new"/);
+  await click('Send');
+  await click('Withdraw twice');
+  await click('Acknowledge');
+  await expect(page.locator('output')).toContainText('"a":"new first second"');
+  await expect(page.locator('body')).toHaveAttribute('data-drafts', /"a":"new first second"/);
 });

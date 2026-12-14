@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +13,7 @@ import { WebSocket } from 'ws';
 import { PROTOCOL_VERSION, TUNNEL_CLOSE, TUNNEL_TARGETS } from '@cc-desk-tunnel/protocol';
 import { createProxyServer } from '../src/server.ts';
 import { accept, playDevice } from './fixtures/carrier.ts';
+import { take, until } from './fixtures/wait.ts';
 import { forwardSocket } from '../src/forward-command.ts';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -48,14 +49,7 @@ async function fixture(t: TestContext, pairMs = 5000) {
     const control = await socket();
     const messages: Message[] = [];
     control.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
-    async function next(type: string) {
-      for (let attempt = 0; attempt < 600; attempt++) {
-        const index = messages.findIndex((message) => message.type === type);
-        if (index >= 0) return messages.splice(index, 1)[0]!;
-        await delay(5);
-      }
-      throw new Error(`No ${type}: ${JSON.stringify(messages)}`);
-    }
+    const next = (type: string) => take(messages, (message) => message.type === type, type);
     control.send(
       JSON.stringify({
         type: 'auth',
@@ -127,17 +121,88 @@ async function fixture(t: TestContext, pairMs = 5000) {
 function collect(socket: Socket) {
   const chunks: Buffer[] = [];
   socket.on('data', (chunk) => chunks.push(chunk));
-  return async (length: number) => {
-    for (let attempt = 0; Buffer.concat(chunks).length < length; attempt++) {
-      assert.ok(attempt < 600, `received ${Buffer.concat(chunks).length} of ${length} bytes`);
-      await delay(5);
-    }
-    return Buffer.concat(chunks);
-  };
+  return (length: number) =>
+    until(
+      () => Buffer.concat(chunks).length >= length && Buffer.concat(chunks),
+      () => `${length} bytes; received ${Buffer.concat(chunks).length}`,
+    );
 }
 // A connection that is reset is closed all the same; `once` would take the error before its close for a failure.
 const ended = (socket: Socket) =>
   new Promise<void>((resolve) => socket.on('error', () => {}).once('close', () => resolve()));
+
+test(
+  'unpaced bidirectional transfers, small streams and control pings progress on one carrier',
+  { timeout: 20_000 },
+  async (t) => {
+    const { openCarrier } = await import(
+      new URL('../../desktop/electron/tunnel-carrier.mjs', import.meta.url).href
+    );
+    const f = await fixture(t);
+    const device = await f.device();
+    const targets = new Set<Socket>();
+    const echo = createServer({ allowHalfOpen: true }, (socket) => {
+      targets.add(socket);
+      socket.on('error', () => {}).once('close', () => targets.delete(socket));
+      socket.pipe(socket);
+    });
+    echo.listen(0, '127.0.0.1');
+    await once(echo, 'listening');
+    const address = echo.address();
+    assert.ok(address && typeof address === 'object');
+    let dials = 0;
+    const carrier = openCarrier(
+      { connectionId: device.connectionId, secret: device.secret },
+      (authority: string) =>
+        authority === TUNNEL_TARGETS.ssh ? { host: '127.0.0.1', port: address.port } : undefined,
+      async () => {
+        dials++;
+        const socket = new WebSocket(f.url, { perMessageDeflate: false });
+        await once(socket, 'open');
+        return socket;
+      },
+      () => assert.fail('unexpected carrier failure'),
+    );
+    t.after(async () => {
+      carrier.close();
+      for (const socket of targets) socket.destroy();
+      await new Promise<void>((resolve) => echo.close(() => resolve()));
+    });
+
+    async function roundTrip(socket: Socket, payload: Buffer) {
+      let received = 0;
+      socket.on('data', (chunk: Buffer) => {
+        assert.ok(chunk.equals(payload.subarray(received, received + chunk.length)));
+        received += chunk.length;
+      });
+      const end = once(socket, 'end');
+      // A single write followed by FIN. Pacing the sender by echoed bytes hides the deadlock.
+      socket.end(payload);
+      await end;
+      assert.equal(received, payload.length);
+    }
+    const large = device.ssh();
+    const started = once(large, 'data');
+    const first = roundTrip(large, randomBytes(16 << 20));
+    const second = roundTrip(device.ssh(), randomBytes(16 << 20));
+    await started;
+    // Hold a receiver open while another full-duplex transfer and a fresh CONNECT make progress.
+    large.pause();
+    const nonce = randomBytes(32);
+    const pong = once(device.control, 'pong');
+    device.control.ping(nonce);
+    await roundTrip(device.ssh(), nonce);
+    assert.deepEqual((await pong)[0], nonce);
+    assert.ok(!large.readableEnded);
+    large.resume();
+    await Promise.all([first, second]);
+    await roundTrip(device.ssh(), randomBytes(32));
+    for (let i = 0; i < 600 && (carrier.size || targets.size); i++) await delay(5);
+    assert.equal(carrier.size, 0);
+    assert.equal(targets.size, 0);
+    assert.equal(dials, 1);
+  },
+);
 
 test('a device signing in is offered a tunnel; its SSH connections are streams of its carrier alone', async (t) => {
   const f = await fixture(t);
@@ -262,15 +327,10 @@ test('the tunnel ends with its control connection: carrier, SSH connections, por
   assert.equal(error.code, 'ECONNREFUSED');
   // The secret died with the tunnel.
   assert.equal(await f.closeCode(device.carrier().socket), TUNNEL_CLOSE.unknown);
-  for (let attempt = 0; ; attempt++) {
-    try {
-      readFileSync(join(f.directory, 'connections', device.connectionId, 'identity'));
-    } catch {
-      break;
-    }
-    assert.ok(attempt < 200, 'credentials were left behind');
-    await delay(10);
-  }
+  await until(
+    () => !existsSync(join(f.directory, 'connections', device.connectionId, 'identity')),
+    'the credentials to be removed',
+  );
   // The next device is welcome once the first is gone.
   await f.device();
 });
@@ -291,14 +351,14 @@ test('two devices are online at once, each with an execution channel of its own'
   );
   // Sessions reach either by a host name of its own, the start of its ID where its name has none to give.
   const list = join(f.directory, 'devices', 'list');
-  const lines = async (count: number) => {
-    for (let attempt = 0; attempt < 600; attempt++) {
-      const text = existsSync(list) ? readFileSync(list, 'utf8') : '';
-      if (text.split('\n').filter(Boolean).length === count) return text;
-      await delay(5);
-    }
-    throw new Error(`devices/list: ${readFileSync(list, 'utf8')}`);
-  };
+  const lines = (count: number) =>
+    until(
+      () => {
+        const text = existsSync(list) ? readFileSync(list, 'utf8') : '';
+        return text.split('\n').filter(Boolean).length === count && text;
+      },
+      () => `${count} lines in devices/list: ${readFileSync(list, 'utf8')}`,
+    );
   const both = await lines(2);
   assert.match(
     both,
@@ -340,17 +400,15 @@ test('forwards are offered by the connection that carries the device’s command
   assert.equal(await f.closeCode(viewer.control), 4002);
   // The device leaving takes its forwards along.
   device.control.close();
-  for (let attempt = 0; ; attempt++) {
+  await until(async () => {
     const tried = connect(port, '127.0.0.1');
     const outcome = await new Promise<string>((resolve) => {
       tried.once('connect', () => resolve('connected'));
       tried.once('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'error'));
     });
     tried.destroy();
-    if (outcome === 'ECONNREFUSED') break;
-    assert.ok(attempt < 100, 'the forward outlived its device');
-    await delay(20);
-  }
+    return outcome === 'ECONNREFUSED';
+  }, 'the forward to end with its device');
 });
 
 // Runs Claude's `forward` command against the service of `directory`, for a session the service does not know.

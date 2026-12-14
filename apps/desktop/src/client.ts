@@ -1,11 +1,14 @@
 import {
+  accountReady,
   continues,
+  directoryProtocol,
   isFragment,
   PROTOCOL_VERSION,
   serverMessageSchema,
 } from '@cc-desk-tunnel/protocol';
 import type { EventPayload, HistoryPage, SessionNotice } from '@cc-desk-tunnel/protocol';
 import { HistoryCache } from './historyCache.ts';
+import { mergeEvents, shownEvents } from './historyEvents.ts';
 import { say, t } from './i18n.ts';
 import type { Range } from './historyCache.ts';
 import type {
@@ -14,10 +17,13 @@ import type {
   Command,
   Device,
   IdleCompaction,
+  ServiceIdentity,
+  ClaudeVersions,
   NativeCapabilities,
   AccountQuota,
   ServerMessage,
   Plugin,
+  MessageQueue,
   Project,
   ServiceUpdate,
   Session,
@@ -47,11 +53,14 @@ type DataMessage = Extract<
       | 'session.stats'
       | 'settings.state'
       | 'compaction.state'
+      | 'identity.state'
+      | 'claude.versions'
       | 'instructions.state'
       | 'web.settings.state'
       | 'web.totp.setup'
       | 'web.certificate.state'
-      | 'plugin.log';
+      | 'plugin.log'
+      | 'bg.log';
   }
 >;
 // Commands answered with a data frame, and the frame each one gets.
@@ -63,6 +72,11 @@ type Replies = {
   'settings.update': 'settings.state';
   'compaction.get': 'compaction.state';
   'compaction.update': 'compaction.state';
+  'identity.update': 'identity.state';
+  'claude.versions.get': 'claude.versions';
+  'claude.versions.install': 'claude.versions';
+  'claude.versions.remove': 'claude.versions';
+  'claude.versions.use': 'claude.versions';
   'instructions.get': 'instructions.state';
   'instructions.update': 'instructions.state';
   'web.settings.get': 'web.settings.state';
@@ -76,6 +90,7 @@ type Replies = {
   'web.certificate.reset': 'web.certificate.state';
   'plugin.try': 'plugin.log';
   'plugin.log': 'plugin.log';
+  'bg.log': 'bg.log';
 };
 
 type NewCommand = Command extends infer C
@@ -100,11 +115,13 @@ export class RequestInterruptedError extends Error {
       'session.stats',
       'settings.get',
       'compaction.get',
+      'claude.versions.get',
       'instructions.get',
       'web.settings.get',
       'web.certificate.get',
       'service.update.check',
       'plugin.log',
+      'bg.log',
     ].includes(type);
     super(readOnly ? t('connection:interrupted.read') : t('connection:interrupted.request'));
     this.name = 'RequestInterruptedError';
@@ -143,6 +160,7 @@ export type ClientState = {
   sessions: Session[];
   // The projects of all the user's computers, as the service keeps them.
   projects: Project[];
+  queues: Record<string, MessageQueue>;
   events: Record<string, SessionEvent[]>;
   // Output a run is in the middle of, as far as it has arrived. It has no place in the history yet: the
   // event that records it takes its place.
@@ -172,6 +190,12 @@ export type ClientState = {
   setupToken: SetupTokenResult | null;
   // The service's idle compaction setting, as it last said; every window is told when it changes.
   compaction: IdleCompaction | null;
+  // What the user named the service by, as it last said, to tell it from their others; every window is told when
+  // it changes.
+  identity: ServiceIdentity | null;
+  // The service's Claude Code versions, as it last said; installing goes on in the background and every window
+  // follows it.
+  claudeVersions: ClaudeVersions | null;
   // What each session's background tasks last said of themselves, by task: kept while the window is open
   // and nowhere else.
   progress: Record<string, Record<string, TaskProgress>>;
@@ -198,6 +222,7 @@ export class ProxyClient {
     plugins: [],
     sessions: [],
     projects: [],
+    queues: {},
     events: {},
     live: {},
     history: {},
@@ -215,6 +240,8 @@ export class ProxyClient {
     account: null,
     setupToken: null,
     compaction: null,
+    identity: null,
+    claudeVersions: null,
     progress: {},
     forwardStates: null,
     forwardRequest: null,
@@ -229,6 +256,8 @@ export class ProxyClient {
     browser?: () => void;
     validate?: () => Promise<boolean>;
     reconnect: boolean;
+    // Never persisted or carried over to a different sign-in.
+    directoryId?: string;
     // Remote mode: opens the bridge in the main process and resolves to its address. A bridge serves one
     // connection, so every attempt asks for a new one.
     bridge?: () => Promise<string>;
@@ -334,6 +363,8 @@ export class ProxyClient {
       mismatch: false,
       preparing: null,
       sessions: [],
+      projects: [],
+      queues: {},
       events: {},
       live: {},
       history: {},
@@ -342,6 +373,8 @@ export class ProxyClient {
       quota: null,
       account: null,
       compaction: null,
+      identity: null,
+      claudeVersions: null,
     });
     this.open();
   }
@@ -378,10 +411,18 @@ export class ProxyClient {
       plugins: [],
       error: null,
       sessions: [],
+      projects: [],
+      queues: {},
       events: {},
       live: {},
       history: {},
       selectedId: null,
+      capabilities: null,
+      quota: null,
+      account: null,
+      compaction: null,
+      identity: null,
+      claudeVersions: null,
     });
     this.open();
   }
@@ -446,7 +487,11 @@ export class ProxyClient {
     );
   }
   private attach(credentials: NonNullable<ProxyClient['credentials']>) {
-    const socket = new WebSocket(credentials.url);
+    // A failed negotiation (including a proxy that strips subprotocols) retries
+    // without the offer. The ordinary auth frame also works with older services.
+    const held = credentials.directoryId;
+    credentials.directoryId = undefined;
+    const socket = new WebSocket(credentials.url, held ? directoryProtocol(held) : undefined);
     this.socket = socket;
     const timeout = setTimeout(() => socket.close(), 50000);
     socket.onopen = () => {
@@ -511,7 +556,7 @@ export class ProxyClient {
           ? message.event.sessionId
           : message.type === 'session.updated'
             ? message.session.id
-            : message.type === 'session.fragment'
+            : message.type === 'session.fragment' || message.type === 'session.queue'
               ? message.sessionId
               : undefined;
       if (sessionId) {
@@ -527,6 +572,21 @@ export class ProxyClient {
         }
       }
       if (message.type === 'ready') {
+        if (
+          message.directoryUnchanged &&
+          (!held ||
+            held !== message.directoryId ||
+            this.disk.historyId !== message.historyId ||
+            this.state.serverDeviceId !== message.serverDeviceId ||
+            message.sessions.length ||
+            message.projects.length)
+        ) {
+          socket.close();
+          return;
+        }
+        const sessions = message.directoryUnchanged ? this.state.sessions : message.sessions;
+        const projects = message.directoryUnchanged ? this.state.projects : message.projects;
+        credentials.directoryId = message.historyId ? message.directoryId : undefined;
         if (message.adapter === 'claude-code' && !credentials.bridge && !credentials.browser)
           credentials.reconnect = false;
         this.established = true;
@@ -538,17 +598,21 @@ export class ProxyClient {
           this.update({ history: {}, events: {}, live: {} });
         }
         this.disk.historyId = message.historyId ?? null;
-        const selectedId = message.sessions.some((session) => session.id === this.state.selectedId)
-          ? this.state.selectedId
-          : null;
+        const selectedId =
+          this.state.selectedId && sessions.some((session) => session.id === this.state.selectedId)
+            ? this.state.selectedId
+            : null;
         this.update({
           status: 'connected',
           connectionId: message.connectionId,
           browser: message.browser ?? null,
           serverDeviceId: message.serverDeviceId,
           files: message.files ?? null,
-          sessions: message.sessions,
-          projects: message.projects,
+          sessions,
+          projects,
+          // A full directory can reflect offline deletions or edits with the same queue count.
+          // The new subscription supplies the current messages alongside its snapshot.
+          queues: message.directoryUnchanged ? this.state.queues : {},
           selectedId,
           error: null,
           adapter: message.adapter,
@@ -557,10 +621,11 @@ export class ProxyClient {
           update: message.update ?? null,
           model: message.model ?? null,
           quota: message.quota ?? null,
+          identity: message.identity ?? null,
         });
-        if (message.historyId) {
+        if (message.historyId && !message.directoryUnchanged) {
           this.disk.use(message.historyId);
-          this.disk.retain(message.sessions.map((session) => session.id));
+          this.disk.retain(sessions.map((session) => session.id));
         }
         if (selectedId) this.present(selectedId);
       } else if (message.type === 'response') {
@@ -626,13 +691,22 @@ export class ProxyClient {
         message.type === 'web.settings.state' ||
         message.type === 'web.totp.setup' ||
         message.type === 'web.certificate.state' ||
-        message.type === 'plugin.log'
+        message.type === 'plugin.log' ||
+        message.type === 'bg.log'
       ) {
         if (this.pending.has(message.requestId)) this.results.set(message.requestId, message);
+      } else if (message.type === 'identity.state') {
+        if (message.requestId && this.pending.has(message.requestId))
+          this.results.set(message.requestId, message);
+        this.update({ identity: message.identity });
       } else if (message.type === 'compaction.state') {
         if (message.requestId && this.pending.has(message.requestId))
           this.results.set(message.requestId, message);
         this.update({ compaction: message.values });
+      } else if (message.type === 'claude.versions') {
+        const { type: _type, requestId, ...versions } = message;
+        if (requestId && this.pending.has(requestId)) this.results.set(requestId, message);
+        this.update({ claudeVersions: versions });
       } else if (message.type === 'service.update') {
         const { type: _type, client, ...update } = message;
         this.update(
@@ -646,7 +720,9 @@ export class ProxyClient {
       } else if (message.type === 'account.state') {
         const { type: _type, ...account } = message;
         // A signed-out account must not keep showing the previous one's identity and quota.
-        this.update(account.loggedIn ? { account } : { account, capabilities: null, quota: null });
+        this.update(
+          accountReady(account) ? { account } : { account, capabilities: null, quota: null },
+        );
       } else if (message.type === 'quota') {
         const { type: _type, ...quota } = message;
         this.update({ quota });
@@ -667,7 +743,11 @@ export class ProxyClient {
         this.upsert(message.session);
       } else if (message.type === 'session.notice') {
         for (const listener of this.notices) listener(message);
+      } else if (message.type === 'session.queue') {
+        this.update({ queues: { ...this.state.queues, [message.sessionId]: message.queue } });
       } else if (message.type === 'session.deleted') {
+        const queues = { ...this.state.queues };
+        delete queues[message.sessionId];
         this.disk.drop(message.sessionId);
         const events = { ...this.state.events };
         const live = { ...this.state.live };
@@ -682,7 +762,7 @@ export class ProxyClient {
         const sessions = this.state.sessions.filter((session) => session.id !== message.sessionId);
         const selectedId =
           this.state.selectedId === message.sessionId ? null : this.state.selectedId;
-        this.update({ sessions, events, live, history, selectedId });
+        this.update({ sessions, events, live, history, queues, selectedId });
       } else if (message.type === 'session.snapshot') {
         this.flushStream();
         const request = this.pending.get(message.requestId);
@@ -706,7 +786,9 @@ export class ProxyClient {
           !this.state.sessions.some((session) => session.id === message.session.id)
         )
           return;
-        this.upsert(message.session);
+        // Earlier pages can finish after live directory updates, unlike a subscription snapshot
+        // whose following updates are buffered. Only take the older events from such a page.
+        if (message.mode !== 'prepend') this.upsert(message.session);
         const id = message.session.id;
         // History up to now ends where unfinished output begins; the service sends that again, whole.
         if (message.mode !== 'prepend' && this.state.live[id]) {
@@ -839,11 +921,22 @@ export class ProxyClient {
     this.pending.clear();
   }
   private upsert(session: Session) {
-    this.update({
-      sessions: [...this.state.sessions.filter((item) => item.id !== session.id), session].sort(
-        (a, b) => b.updatedAt.localeCompare(a.updatedAt),
-      ),
-    });
+    const current = this.state.sessions;
+    const previous = current.findIndex((item) => item.id === session.id);
+    // A subscription snapshot often repeats the exact session we just received.
+    if (previous >= 0 && JSON.stringify(current[previous]) === JSON.stringify(session)) return;
+    const sessions = current.slice();
+    if (previous >= 0) sessions.splice(previous, 1);
+    // Insert after equal timestamps, as a stable sort of the appended item would.
+    let first = 0;
+    let end = sessions.length;
+    while (first < end) {
+      const mid = Math.floor((first + end) / 2);
+      if (sessions[mid]!.updatedAt.localeCompare(session.updatedAt) >= 0) first = mid + 1;
+      else end = mid;
+    }
+    sessions.splice(first, 0, session);
+    this.update({ sessions });
   }
   private flushStream() {
     clearTimeout(this.streamTimer);
@@ -908,11 +1001,7 @@ export class ProxyClient {
     history?: HistoryState,
     replace = false,
   ) {
-    const bySequence = new Map(
-      (replace ? [] : (this.state.events[sessionId] ?? [])).map((event) => [event.sequence, event]),
-    );
-    for (const event of events) bySequence.set(event.sequence, event);
-    const combined = [...bySequence.values()].sort((a, b) => a.sequence - b.sequence);
+    const combined = mergeEvents(replace ? [] : (this.state.events[sessionId] ?? []), events);
     const previous = history ??
       this.state.history[sessionId] ?? {
         firstSequence: combined[0]?.sequence ?? 0,
@@ -938,11 +1027,7 @@ export class ProxyClient {
   // A session's events as they are shown: what is recorded, then the output still arriving, where the event
   // that records it will be.
   shown(sessionId: string): SessionEvent[] {
-    const recorded = this.state.events[sessionId] ?? [];
-    const unfinished = this.state.live[sessionId];
-    return unfinished
-      ? [...recorded, { ...unfinished, sequence: (recorded.at(-1)?.sequence ?? 0) + 1 }]
-      : recorded;
+    return shownEvents(this.state.events[sessionId] ?? [], this.state.live[sessionId]);
   }
   private load(sessionId: string) {
     const previous = this.state.history[sessionId];
@@ -1070,13 +1155,15 @@ export class ProxyClient {
     const events = { ...this.state.events };
     const live = { ...this.state.live };
     const history = { ...this.state.history };
+    const queues = { ...this.state.queues };
     while (this.cacheOrder.length > 4) {
       const evicted = this.cacheOrder.shift()!;
       delete events[evicted];
       delete live[evicted];
       delete history[evicted];
+      delete queues[evicted];
     }
-    this.update({ selectedId: sessionId, events, live, history });
+    this.update({ selectedId: sessionId, events, live, history, queues });
     this.present(sessionId);
   }
   // A session not in memory shows what is kept of it at once; the service is then asked for what came since.
@@ -1134,6 +1221,7 @@ export class ProxyClient {
       events: keep(this.state.events),
       live: keep(this.state.live),
       history: keep(this.state.history),
+      queues: keep(this.state.queues),
     });
     const selected = this.state.selectedId;
     if (selected && (!sessionId || selected === sessionId)) this.select(selected);
@@ -1174,16 +1262,19 @@ export class ProxyClient {
           this.socket?.send(JSON.stringify({ type: 'session.history.cancel', requestId }));
         reject(new Error(history ? t('connection:historyStalled') : t('connection:timeout')));
       };
+      // A closing terminal may still be draining a 30-second ACK window.
       const wait =
-        history ||
-        command.type === 'session.status' ||
-        command.type.startsWith('account.') ||
-        command.type.startsWith('service.')
-          ? 30000
-          : // A trial waits for the plugin's commands, which it lets run for a minute.
-            command.type === 'plugin.try'
-            ? 70000
-            : 10000;
+        command.type === 'terminal.close'
+          ? 45000
+          : history ||
+              command.type === 'session.status' ||
+              command.type.startsWith('account.') ||
+              command.type.startsWith('service.')
+            ? 30000
+            : // A trial waits for the plugin's commands, which it lets run for a minute.
+              command.type === 'plugin.try'
+              ? 70000
+              : 10000;
       const request = {
         resolve,
         reject,

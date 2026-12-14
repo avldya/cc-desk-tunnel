@@ -22,11 +22,19 @@ export class NativeInput {
     if (this.outstanding.size >= 32)
       throw new DomainError('input_busy', phrase('service:run.inputBusy'));
   }
-  submit(id: string, text: string) {
+  // The service commits the submission with the user's message and returns any one-time notice
+  // for the model. Until that succeeds the SDK must not see this input, even if already waiting.
+  submit(
+    id: string,
+    text: string,
+    commit?: (submitted: Extract<EventPayload, { type: 'message.delivery' }>) => string,
+  ) {
     this.assertWritable();
+    const submitted = { type: 'message.delivery', messageId: id, status: 'submitted' } as const;
+    const notice = commit ? commit(submitted) : '';
+    if (!commit) this.emit(submitted);
     this.outstanding.set(id, { delivered: false, received: false });
-    this.messages.push({ id, text });
-    this.emit({ type: 'message.delivery', messageId: id, status: 'submitted' });
+    this.messages.push({ id, text: notice + text });
     this.wake?.();
   }
   async *stream(): AsyncGenerator<SDKUserMessage> {
@@ -38,8 +46,8 @@ export class NativeInput {
         });
         continue;
       }
-      this.outstanding.get(message.id)!.delivered = true;
       this.emit({ type: 'message.delivery', messageId: message.id, status: 'queued' });
+      this.outstanding.get(message.id)!.delivered = true;
       yield {
         type: 'user',
         uuid: message.id as SDKUserMessage['uuid'],

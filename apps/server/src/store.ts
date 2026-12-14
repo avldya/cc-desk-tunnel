@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementResultingChanges, type StatementSync } from 'node:sqlite';
 import {
   continues,
   isFragment,
@@ -14,6 +14,13 @@ import {
 } from '@cc-desk-tunnel/protocol';
 import { deviceTerms, systemShell } from './device-terms.ts';
 import { deviceSection } from './session-prompt.ts';
+import {
+  copyMemory,
+  defaultMemoryDirectory,
+  memoryDirectory,
+  mergeMemory,
+  overfull,
+} from './shared-memory.ts';
 import type { Execution } from './device-terms.ts';
 import { phrase } from '@cc-desk-tunnel/i18n';
 import { DomainError, said } from './errors.ts';
@@ -24,6 +31,7 @@ import type {
   Effort,
   EventPayload,
   HistoryPage,
+  MessageQueue,
   PermissionMode,
   Project,
   Session,
@@ -32,6 +40,9 @@ import type {
 } from '@cc-desk-tunnel/protocol';
 
 type StoredSession = SessionSnapshot & { createRequestId: string };
+type StoreStamp = { local: number; external: number };
+const sameStamp = (a: StoreStamp | undefined, b: StoreStamp) =>
+  a?.local === b.local && a.external === b.external;
 export const createInput = (
   deviceId: string,
   path: string,
@@ -91,23 +102,71 @@ is not in it. Once all is well this directory can be deleted.
 // Reading a session's native state when it is opened is not use of it: these do not move it up the list.
 const stateReadings = new Set<EventPayload['type']>(['native.capabilities', 'native.metrics']);
 
+const readingQuery = {
+  capabilities: `SELECT session_id, sequence, data FROM events
+    WHERE json_extract(data, '$.payload.type') = 'native.capabilities' ORDER BY rowid DESC LIMIT 1`,
+  metrics: `SELECT session_id, sequence, data FROM events WHERE session_id = ?
+    AND json_extract(data, '$.payload.type') = 'native.metrics' ORDER BY sequence DESC LIMIT 1`,
+  cachedTurn: `SELECT session_id, sequence, data FROM events WHERE session_id = ?
+    AND json_extract(data, '$.payload.type') IN ('native.metrics', 'native.compact')
+    AND (json_extract(data, '$.payload.type') = 'native.compact' OR json_extract(data, '$.payload.cacheTtl') IS NOT NULL)
+    ORDER BY sequence DESC LIMIT 1`,
+};
+type Reading = keyof typeof readingQuery;
+
+// A session as a list shows it: with how many messages wait in its queue, and whether the queue is paused.
+function queued(session: Session, queue?: MessageQueue): Session {
+  delete session.queued;
+  if (queue?.items.length) session.queued = { count: queue.items.length, paused: queue.paused };
+  return session;
+}
+
+function listed(row: { [key: string]: unknown }) {
+  const session = sessionSchema.parse(JSON.parse(String(row.metadata)));
+  return queued(session, row.data ? JSON.parse(String(row.data)) : undefined);
+}
+
+// Keep CLI slash commands at the start of the prompt, without consuming a pending notice.
+function slashCommand(text: string) {
+  return /^\/[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.:-]*(?=\s|$)/u.test(text.trimStart());
+}
+export function nativeInputText(text: string) {
+  return slashCommand(text) ? text.trimStart() : text;
+}
+
 export class SessionStore {
   directory: string;
   database: DatabaseSync;
+  private stampQuery?: StatementSync;
+  private externalVersion?: number;
   // Sessions as last read or written: an event is recorded without reading its session back.
   private known = new Map<string, { record: string; createRequestId: string }>();
+  // Session reads only need the summary. Only callers of queue() need a private copy of the drafts.
+  private queues = new Map<string, MessageQueue>();
 
-  constructor(directory: string) {
+  // Claude Code's configuration directory, where it keeps a directory's memory by itself (see shared-memory.ts).
+  private claudeConfig?: string;
+
+  constructor(directory: string, { claudeConfig }: { claudeConfig?: string } = {}) {
     this.directory = directory;
+    this.claudeConfig = claudeConfig;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.database = new DatabaseSync(join(directory, 'sessions.sqlite'));
     if (process.platform !== 'win32') chmodSync(join(directory, 'sessions.sqlite'), 0o600);
     this.database.exec(`
       PRAGMA journal_mode = WAL;
+      -- In WAL mode NORMAL syncs at checkpoints instead of on every commit: a crash of the process loses nothing and
+      -- the library is never corrupted; only an outage of the whole machine may take back the last few writes.
+      PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY, metadata TEXT NOT NULL, create_request_id TEXT UNIQUE NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS queues (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, data TEXT NOT NULL
+      );
+      UPDATE queues SET data = json_set(data, '$.paused', json('true'))
+        WHERE json_array_length(data, '$.items') > 0 AND NOT json_extract(data, '$.paused');
       CREATE TABLE IF NOT EXISTS events (
         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
         sequence INTEGER NOT NULL, run_id TEXT NOT NULL, data TEXT NOT NULL,
@@ -132,6 +191,14 @@ export class SessionStore {
       CREATE TABLE IF NOT EXISTS projects (
         device_id TEXT NOT NULL, path_key TEXT NOT NULL, path TEXT NOT NULL, device TEXT NOT NULL,
         name TEXT, created_at TEXT NOT NULL,
+        PRIMARY KEY (device_id, path_key)
+      );
+      -- The memory of a folder of a computer, kept like its native root after it is no project any more: its Git
+      -- remote as reported, and the group whose memory it shares, if any (see shared-memory.ts). manual: the user
+      -- linked it or took it out of a group, which the remote does not change.
+      CREATE TABLE IF NOT EXISTS project_memory (
+        device_id TEXT NOT NULL, path_key TEXT NOT NULL, remote TEXT, memory TEXT,
+        manual INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (device_id, path_key)
       );
     `);
@@ -371,10 +438,19 @@ export class SessionStore {
     }
   }
   projects(): Project[] {
+    // Each group's index is read once.
+    const full = new Map<string, boolean>();
+    const overfullGroup = (group: string) => {
+      if (!full.has(group)) full.set(group, overfull(memoryDirectory(this.directory, group)));
+      return full.get(group)!;
+    };
     return this.database
       .prepare(
-        `SELECT projects.device, projects.path, projects.name, projects.created_at, native_roots.root
-        FROM projects JOIN native_roots USING (device_id, path_key) ORDER BY projects.created_at, projects.rowid`,
+        `SELECT projects.device, projects.path, projects.name, projects.created_at, native_roots.root,
+          project_memory.remote, project_memory.memory, project_memory.manual
+        FROM projects JOIN native_roots USING (device_id, path_key)
+        LEFT JOIN project_memory USING (device_id, path_key)
+        ORDER BY projects.created_at, projects.rowid`,
       )
       .all()
       .map((row) => ({
@@ -383,7 +459,201 @@ export class SessionStore {
         ...(row.name ? { name: String(row.name) } : {}),
         root: String(row.root),
         createdAt: String(row.created_at),
+        ...(row.remote ? { remote: String(row.remote) } : {}),
+        ...(row.memory
+          ? {
+              memory: {
+                group: String(row.memory),
+                ...(row.manual ? { manual: true as const } : {}),
+                ...(overfullGroup(String(row.memory)) ? { overfull: true as const } : {}),
+              },
+            }
+          : {}),
       }));
+  }
+  // What the service keeps of a folder's memory.
+  private memoryRow(deviceId: string, path: string) {
+    const row = this.database
+      .prepare(
+        'SELECT remote, memory, manual FROM project_memory WHERE device_id = ? AND path_key = ?',
+      )
+      .get(deviceId, pathKey(path));
+    return row
+      ? {
+          remote: row.remote === null ? null : String(row.remote),
+          memory: row.memory === null ? null : String(row.memory),
+          manual: !!row.manual,
+        }
+      : undefined;
+  }
+  // The projects that share a group's memory.
+  private members(group: string) {
+    return this.database
+      .prepare(
+        `SELECT project_memory.device_id, projects.path FROM project_memory JOIN projects USING (device_id, path_key)
+        WHERE project_memory.memory = ?`,
+      )
+      .all(group)
+      .map((row) => ({ deviceId: String(row.device_id), path: String(row.path) }));
+  }
+  // The memory a folder's sessions have now: its group's, or the one Claude Code keeps for the directory it works in
+  // for the folder, if it has one.
+  private currentMemory(deviceId: string, path: string) {
+    const group = this.memoryRow(deviceId, path)?.memory;
+    if (group) return memoryDirectory(this.directory, group);
+    const row = this.database
+      .prepare('SELECT root FROM native_roots WHERE device_id = ? AND path_key = ?')
+      .get(deviceId, pathKey(path));
+    // As `nativeDirectory` in claude.ts has it.
+    return row
+      ? defaultMemoryDirectory(join(this.directory, 'native', String(row.root)), this.claudeConfig)
+      : undefined;
+  }
+  // Puts a folder into a group, bringing what its sessions remembered along: the group's memory gains it, and the
+  // memory it had stays as it was.
+  private joinGroup(deviceId: string, path: string, group: string, manual: boolean) {
+    const had = this.currentMemory(deviceId, path);
+    mkdirSync(memoryDirectory(this.directory, group), { recursive: true, mode: 0o700 });
+    if (had) mergeMemory(had, memoryDirectory(this.directory, group));
+    this.database
+      .prepare(
+        `INSERT INTO project_memory (device_id, path_key, memory, manual) VALUES (?, ?, ?, ?)
+        ON CONFLICT(device_id, path_key) DO UPDATE SET memory = excluded.memory, manual = excluded.manual`,
+      )
+      .run(deviceId, pathKey(path), group, manual ? 1 : 0);
+  }
+  // A folder's group, made for it now if it has none.
+  private groupOf(deviceId: string, path: string) {
+    const row = this.memoryRow(deviceId, path);
+    if (row?.memory) return row.memory;
+    const group = randomUUID();
+    this.joinGroup(deviceId, path, group, row?.manual ?? false);
+    return group;
+  }
+  // What a computer reports of a project's Git remote. Projects with the same one share a memory from then, those
+  // the user linked or took out of a group aside: one that has none, or is the only one with its remote, keeps its
+  // own memory. Says whether anything changed.
+  remote(deviceId: string, path: string, remote: string | null) {
+    if (!this.isProject(deviceId, path)) return false;
+    const before = this.memoryRow(deviceId, path);
+    if ((before?.remote ?? null) === remote) return false;
+    this.database
+      .prepare(
+        `INSERT INTO project_memory (device_id, path_key, remote) VALUES (?, ?, ?)
+        ON CONFLICT(device_id, path_key) DO UPDATE SET remote = excluded.remote`,
+      )
+      .run(deviceId, pathKey(path), remote);
+    if (!remote || before?.manual) return true;
+    const partners = this.database
+      .prepare(
+        `SELECT project_memory.device_id, projects.path, project_memory.memory
+        FROM project_memory JOIN projects USING (device_id, path_key)
+        WHERE project_memory.remote = ? AND NOT project_memory.manual
+          AND NOT (project_memory.device_id = ? AND project_memory.path_key = ?)
+        ORDER BY projects.created_at, projects.rowid`,
+      )
+      .all(remote, deviceId, pathKey(path))
+      .map((row) => ({
+        deviceId: String(row.device_id),
+        path: String(row.path),
+        memory: row.memory === null ? null : String(row.memory),
+      }));
+    const grouped = partners.find((partner) => partner.memory)?.memory;
+    if (grouped) {
+      if (grouped !== before?.memory) this.joinGroup(deviceId, path, grouped, false);
+      return true;
+    }
+    if (!partners.length) return true;
+    // A group of its own alone, as a project another links to has, takes the others in; one it shares with
+    // projects of another remote stays theirs.
+    const own = before?.memory;
+    const group =
+      own &&
+      this.members(own).every(
+        (member) => member.deviceId === deviceId && pathKey(member.path) === pathKey(path),
+      )
+        ? own
+        : randomUUID();
+    for (const partner of partners) this.joinGroup(partner.deviceId, partner.path, group, false);
+    if (group !== own) this.joinGroup(deviceId, path, group, false);
+    return true;
+  }
+  // Has a project share the memory of another project, which gets a group for it if it has none.
+  linkMemory(deviceId: string, path: string, to: { deviceId: string; path: string }) {
+    if (!this.isProject(deviceId, path) || !this.isProject(to.deviceId, to.path))
+      throw new DomainError('not_found', phrase('service:project.notFound'));
+    if (deviceId === to.deviceId && pathKey(path) === pathKey(to.path))
+      throw new DomainError('memory_same', phrase('service:sharedMemory.same'));
+    const group = this.groupOf(to.deviceId, to.path);
+    if (this.memoryRow(deviceId, path)?.memory !== group)
+      this.joinGroup(deviceId, path, group, true);
+    else
+      this.database
+        .prepare('UPDATE project_memory SET manual = 1 WHERE device_id = ? AND path_key = ?')
+        .run(deviceId, pathKey(path));
+  }
+  // Gives a project that shares its memory a group of its own, which starts as a copy of the memory it shared. It
+  // stays apart until the user links it again, whatever its remote.
+  unlinkMemory(deviceId: string, path: string) {
+    const row = this.memoryRow(deviceId, path);
+    if (!this.isProject(deviceId, path))
+      throw new DomainError('not_found', phrase('service:project.notFound'));
+    if (!row?.memory || this.members(row.memory).length < 2)
+      throw new DomainError('memory_not_shared', phrase('service:sharedMemory.notShared'));
+    const group = randomUUID();
+    copyMemory(memoryDirectory(this.directory, row.memory), memoryDirectory(this.directory, group));
+    this.database
+      .prepare(
+        'UPDATE project_memory SET memory = ?, manual = 1 WHERE device_id = ? AND path_key = ?',
+      )
+      .run(group, deviceId, pathKey(path));
+  }
+  // Has a session use the memory of a project other than its own, which gets a group for it if it has none; with
+  // none, or its own project, the session uses its own project's again.
+  sessionMemory(sessionId: string, project: { deviceId: string; path: string } | null) {
+    const { session } = this.get(sessionId);
+    if (
+      project &&
+      !(
+        session.device?.id === project.deviceId &&
+        pathKey(session.projectPath) === pathKey(project.path)
+      )
+    ) {
+      if (!this.isProject(project.deviceId, project.path))
+        throw new DomainError('not_found', phrase('service:project.notFound'));
+      this.groupOf(project.deviceId, project.path);
+      session.memory = { device: project.deviceId, path: project.path };
+    } else delete session.memory;
+    this.save(session);
+    return session;
+  }
+  // The memory a session's CLI is told to use, where it is not the one Claude Code keeps for the directory it works
+  // in: that of the project the user chose for the session, or that of the project it is in now, when it is a
+  // group's. `shared`: other projects use it as well.
+  memoryOf(session: Session) {
+    const own = session.device && { deviceId: session.device.id, path: session.projectPath };
+    const chosen = session.memory && { deviceId: session.memory.device, path: session.memory.path };
+    const from = chosen ?? own;
+    // A session that kept the directory of the project it was in before (see `move`) keeps that one's memory, as it
+    // would by itself, unless the project it is in now has a group.
+    const kept =
+      !chosen && session.nativeRoot
+        ? this.database
+            .prepare(
+              `SELECT project_memory.memory FROM native_roots JOIN project_memory USING (device_id, path_key)
+              WHERE native_roots.root = ? AND project_memory.memory IS NOT NULL`,
+            )
+            .get(session.nativeRoot)?.memory
+        : undefined;
+    const group =
+      (from && this.memoryRow(from.deviceId, from.path)?.memory) ||
+      (kept ? String(kept) : undefined);
+    if (!group) return undefined;
+    const others = this.members(group).filter(
+      (member) =>
+        !own || member.deviceId !== own.deviceId || pathKey(member.path) !== pathKey(own.path),
+    );
+    return { directory: memoryDirectory(this.directory, group), shared: others.length > 0 };
   }
   isProject(deviceId: string, path: string) {
     return !!this.database
@@ -394,12 +664,13 @@ export class SessionStore {
   // that is already keeps its place in the list, and its name unless another is given.
   register(device: Device, path: string, name?: string, createdAt = new Date().toISOString()) {
     this.rootFor(device, path);
-    this.database
+    const result = this.database
       .prepare(
         `INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, path_key) DO UPDATE SET name = COALESCE(excluded.name, projects.name)`,
       )
       .run(device.id, pathKey(path), path, JSON.stringify(device), name ?? null, createdAt);
+    this.preserveReadings(result);
   }
   // The folder and its sessions stay where they are, and so does the directory Claude Code worked in for it: made a
   // project again, it has its memory back.
@@ -418,13 +689,68 @@ export class SessionStore {
 
   list(): Session[] {
     return this.database
-      .prepare('SELECT metadata FROM sessions')
+      .prepare('SELECT metadata, data FROM sessions LEFT JOIN queues ON session_id = id')
       .all()
-      .map((row) => sessionSchema.parse(JSON.parse(String(row.metadata))))
+      .map(listed)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
+  // Keep only the last two answers used on reconnect, one per query. A rolled-back
+  // write also advances total_changes(); data_version covers other connections.
+  private lastPresence?: { stamp: StoreStamp; deviceId: string; found: boolean };
+  private lastName?: { stamp: StoreStamp; device: string };
+  private stamp() {
+    if (this.database.isTransaction) return;
+    this.stampQuery ??= this.database.prepare(
+      'SELECT total_changes() AS local, data_version AS external FROM pragma_data_version',
+    );
+    const stamp = this.stampQuery.get() as StoreStamp;
+    if (this.externalVersion !== stamp.external) {
+      // An external rename must survive a subsequent subscription or metadata write.
+      this.known.clear();
+      this.queues.clear();
+      this.externalVersion = stamp.external;
+    }
+    return stamp;
+  }
+  private revision?: { stamp: StoreStamp; id: string; groups: Map<string, boolean> };
+  directoryId() {
+    const stamp = this.stamp();
+    if (!stamp) return;
+    // MEMORY.md can change without any database write. Check each visible group once on reconnect.
+    if (!this.revision || !sameStamp(stamp, this.revision.stamp)) {
+      const groups = new Map<string, boolean>();
+      for (const { memory } of this.database
+        .prepare(
+          'SELECT DISTINCT memory FROM project_memory JOIN projects USING (device_id, path_key) WHERE memory IS NOT NULL',
+        )
+        .all())
+        groups.set(String(memory), overfull(memoryDirectory(this.directory, String(memory))));
+      this.revision = { stamp, id: randomUUID(), groups };
+    } else {
+      for (const [group, full] of this.revision.groups) {
+        const current = overfull(memoryDirectory(this.directory, group));
+        if (current !== full) {
+          this.revision.groups.set(group, current);
+          this.revision.id = randomUUID();
+        }
+      }
+    }
+    return this.revision.id;
+  }
+  hasDevice(deviceId: string): boolean {
+    const stamp = this.stamp();
+    if (this.lastPresence?.deviceId === deviceId && sameStamp(stamp, this.lastPresence.stamp))
+      return this.lastPresence.found;
+    const found = !!this.database
+      .prepare("SELECT 1 FROM sessions WHERE json_extract(metadata, '$.device.id') = ? LIMIT 1")
+      .get(deviceId);
+    if (stamp) this.lastPresence = { stamp, deviceId, found };
+    return found;
+  }
+
   private entry(sessionId: string) {
+    this.stamp();
     let entry = this.known.get(sessionId);
     if (!entry) {
       const row = this.database
@@ -435,7 +761,8 @@ export class SessionStore {
         record: JSON.stringify(sessionSchema.parse(JSON.parse(String(row.metadata)))),
         createRequestId: String(row.create_request_id),
       };
-      this.known.set(sessionId, entry);
+      // A caller can still roll back a rename read through an outer savepoint.
+      if (!this.database.isTransaction) this.known.set(sessionId, entry);
     }
     return entry;
   }
@@ -444,7 +771,7 @@ export class SessionStore {
     const entry = this.entry(sessionId);
     const store = this;
     return {
-      session: JSON.parse(entry.record) as Session,
+      session: queued(JSON.parse(entry.record) as Session, this.readQueue(sessionId)),
       createRequestId: entry.createRequestId,
       get events() {
         return store.events(sessionId);
@@ -499,39 +826,90 @@ export class SessionStore {
       )
       .get(sessionId);
   }
-  // What Claude Code last said the account offers, in whichever session it said it: the newest such event, found
-  // from the end.
+  // Keep at most one location (or a confirmed miss) per query, never a copy of
+  // the payload. Credit only direct writes known to leave a result unchanged.
+  // Trigger side effects, external writes, forks and deletions still invalidate it.
+  private readings = new Map<
+    Reading,
+    {
+      stamp: StoreStamp;
+      sessionId?: string;
+      position: { sessionId: string; sequence: number } | null;
+    }
+  >();
+  private preserveReadings(result: StatementResultingChanges, payload?: EventPayload) {
+    if (!this.readings.size) return;
+    if (payload?.type === 'native.capabilities') this.readings.delete('capabilities');
+    if (payload?.type === 'native.metrics') this.readings.delete('metrics');
+    if (
+      payload?.type === 'native.compact' ||
+      (payload?.type === 'native.metrics' && payload.cacheTtl)
+    )
+      this.readings.delete('cachedTurn');
+    for (const held of this.readings.values()) held.stamp.local += Number(result.changes);
+  }
+  private reading(kind: Reading, sessionId?: string) {
+    const stamp = this.stamp();
+    const held = this.readings.get(kind);
+    const hit =
+      held && held.sessionId === sessionId && sameStamp(stamp, held.stamp) ? held : undefined;
+    if (hit?.position === null) return;
+    const row = hit
+      ? this.database
+          .prepare('SELECT data FROM events WHERE session_id = ? AND sequence = ?')
+          .get(hit.position.sessionId, hit.position.sequence)
+      : this.database
+          .prepare(readingQuery[kind])
+          .get(...(sessionId === undefined ? [] : [sessionId]));
+    if (!hit && stamp)
+      this.readings.set(kind, {
+        stamp,
+        sessionId,
+        position: row
+          ? { sessionId: String(row.session_id), sequence: Number(row.sequence) }
+          : null,
+      });
+    return row ? (JSON.parse(String(row.data)) as SessionEvent) : undefined;
+  }
   latestCapabilities() {
-    const row = this.database
-      .prepare(
-        "SELECT data FROM events WHERE json_extract(data, '$.payload.type') = 'native.capabilities' ORDER BY rowid DESC LIMIT 1",
-      )
-      .get();
-    const payload = row ? (JSON.parse(String(row.data)) as SessionEvent).payload : undefined;
+    const payload = this.reading('capabilities')?.payload;
     return payload?.type === 'native.capabilities' ? payload : null;
   }
-  // The session's last reading of its native state.
   lastMetrics(sessionId: string) {
-    const row = this.database
-      .prepare(
-        "SELECT data FROM events WHERE session_id = ? AND json_extract(data, '$.payload.type') = 'native.metrics' ORDER BY sequence DESC LIMIT 1",
-      )
-      .get(sessionId);
-    const payload = row ? (JSON.parse(String(row.data)) as SessionEvent).payload : undefined;
+    const payload = this.reading('metrics', sessionId)?.payload;
     return payload?.type === 'native.metrics' ? payload : null;
   }
-  // The figures of the last turn that wrote a prompt cache, and when it ended; none once the session was compacted
-  // after it, as a terminal's CLI does by itself while it is idle.
+  // A compaction ends the usefulness of the preceding cache reading.
   lastCachedTurn(sessionId: string) {
-    const row = this.database
-      .prepare(
-        "SELECT data FROM events WHERE session_id = ? AND json_extract(data, '$.payload.type') IN ('native.metrics', 'native.compact') AND (json_extract(data, '$.payload.type') = 'native.compact' OR json_extract(data, '$.payload.cacheTtl') IS NOT NULL) ORDER BY sequence DESC LIMIT 1",
-      )
-      .get(sessionId);
-    const event = row ? (JSON.parse(String(row.data)) as SessionEvent) : undefined;
+    const event = this.reading('cachedTurn', sessionId);
     return event?.payload.type === 'native.metrics'
       ? { metrics: event.payload, endedAt: Date.parse(event.createdAt) }
       : null;
+  }
+  private readQueue(sessionId: string): MessageQueue {
+    const cached = !this.database.isTransaction && this.queues.get(sessionId);
+    if (cached) return cached;
+    const row = this.database
+      .prepare('SELECT data FROM queues WHERE session_id = ?')
+      .get(sessionId);
+    const queue: MessageQueue = row ? JSON.parse(String(row.data)) : { paused: false, items: [] };
+    if (!this.database.isTransaction) this.queues.set(sessionId, queue);
+    return queue;
+  }
+  queue(sessionId: string): MessageQueue {
+    this.stamp();
+    return structuredClone(this.readQueue(sessionId));
+  }
+  saveQueue(sessionId: string, queue: MessageQueue) {
+    const result =
+      !queue.items.length && !queue.paused
+        ? this.database.prepare('DELETE FROM queues WHERE session_id = ?').run(sessionId)
+        : this.database
+            .prepare('INSERT OR REPLACE INTO queues VALUES (?, ?)')
+            .run(sessionId, JSON.stringify(queue));
+    this.preserveReadings(result);
+    // The transaction may still roll back. Never cache its uncommitted queue.
+    this.queues.delete(sessionId);
   }
   userMessage(sessionId: string, messageId: string) {
     const row = this.database
@@ -540,6 +918,22 @@ export class SessionStore {
       )
       .get(sessionId, messageId);
     return row ? (JSON.parse(String(row.data)) as SessionEvent) : undefined;
+  }
+  // A first send was followed by a running status and then its delivery. An additional send
+  // went straight to delivery. Only a retry needs to check for an interrupted older write.
+  afterMessage(event: SessionEvent): EventPayload[] {
+    if (event.payload.type !== 'message.user') return [];
+    // Restart closes any older pending sends first. Their outcomes say nothing about this one.
+    return this.database
+      .prepare(
+        `SELECT data FROM events WHERE session_id = ? AND run_id = ? AND sequence > ?
+         AND NOT (json_extract(data, '$.payload.type') = 'message.delivery'
+           AND json_extract(data, '$.payload.status') IN ('not_sent', 'unconfirmed')
+           AND json_extract(data, '$.payload.messageId') <> ?)
+         ORDER BY sequence LIMIT 2`,
+      )
+      .all(event.sessionId, event.runId, event.sequence, event.payload.messageId)
+      .map((row) => (JSON.parse(String(row.data)) as SessionEvent).payload);
   }
 
   // The session's folder becomes a project of its computer unless the session is a plain one.
@@ -579,9 +973,10 @@ export class SessionStore {
         activeRun: null,
       };
       if (!plain) this.register(device, projectPath);
-      this.database
+      const result = this.database
         .prepare('INSERT INTO sessions VALUES (?, ?, ?)')
         .run(session.id, JSON.stringify(session), requestId);
+      this.preserveReadings(result);
       this.rememberCreation(session.id, input);
       this.database.exec('RELEASE create_session');
       return session;
@@ -611,9 +1006,10 @@ export class SessionStore {
     const projectPath = join(this.directory, 'native', root);
     this.database.exec('BEGIN');
     try {
-      this.database
+      const result = this.database
         .prepare('INSERT INTO native_roots VALUES (?, ?, ?)')
         .run(device.id, pathKey(projectPath), root);
+      this.preserveReadings(result);
       const session = this.create(requestId, title, projectPath, device, true, autoTitle, input);
       this.database.exec('COMMIT');
       return session;
@@ -624,7 +1020,10 @@ export class SessionStore {
   }
 
   private rememberCreation(sessionId: string, input: string) {
-    this.database.prepare('INSERT INTO creation_inputs VALUES (?, ?)').run(sessionId, input);
+    const result = this.database
+      .prepare('INSERT INTO creation_inputs VALUES (?, ?)')
+      .run(sessionId, input);
+    this.preserveReadings(result);
   }
   existingCreate(
     requestId: string,
@@ -646,11 +1045,11 @@ export class SessionStore {
   created(requestId: string, input: string, legacy: (session: Session) => boolean | undefined) {
     const row = this.database
       .prepare(
-        'SELECT metadata, input FROM sessions LEFT JOIN creation_inputs ON session_id = id WHERE create_request_id = ?',
+        'SELECT metadata, input, data FROM sessions LEFT JOIN creation_inputs ON creation_inputs.session_id = id LEFT JOIN queues ON queues.session_id = id WHERE create_request_id = ?',
       )
       .get(requestId);
     if (!row) return undefined;
-    const session = sessionSchema.parse(JSON.parse(String(row.metadata)));
+    const session = listed(row);
     if (row.input === null ? !legacy(session) : row.input !== input)
       throw new DomainError('request_conflict', phrase('service:request.conflict'));
     return session;
@@ -684,7 +1083,7 @@ export class SessionStore {
       beforeSequence,
     ]),
   ): Session {
-    const { session: source } = this.get(sourceId);
+    const { queued: _, ...source } = this.get(sourceId).session;
     const now = new Date().toISOString();
     this.database.exec('BEGIN');
     try {
@@ -739,6 +1138,49 @@ export class SessionStore {
     return { session, events: this.events(sessionId, afterSequence) };
   }
 
+  private fitsHistoryPage(sessionId: string, after: number, last: number) {
+    // Merged histories have holes. A wide gap may still fit, so probe the sequence
+    // index for the first excess event before reading any event sizes.
+    if (
+      last - after > pageEvents &&
+      this.database
+        .prepare('SELECT 1 FROM events WHERE session_id = ? AND sequence > ? LIMIT 1 OFFSET ?')
+        .get(sessionId, after, pageEvents)
+    )
+      return false;
+    const size = this.database
+      .prepare(
+        'SELECT COUNT(*) AS count, COALESCE(SUM(octet_length(data)), 0) AS bytes FROM events WHERE session_id = ? AND sequence > ?',
+      )
+      .get(sessionId, after)!;
+    return Number(size.count) <= pageEvents && Number(size.bytes) <= pageBytes;
+  }
+
+  private historyRuns(sessionId: string, lower: number, upper: number) {
+    // Grouping is cheaper on short ranges, where every event may be needed.
+    if (upper - lower - 1 <= pageEvents)
+      return this.database
+        .prepare(
+          `SELECT run_id, MIN(sequence) AS first FROM events
+           WHERE session_id = ? AND sequence > ? AND sequence < ?
+           GROUP BY run_id ORDER BY first DESC`,
+        )
+        .all(sessionId, lower, upper);
+    // Walk backwards, yielding only the first event of each run in this range.
+    // The events_run index checks for predecessors even when runs interleave.
+    return this.database
+      .prepare(
+        `SELECT e.run_id, e.sequence AS first FROM events e
+         WHERE e.session_id = ? AND e.sequence > ? AND e.sequence < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM events p WHERE p.session_id = e.session_id AND p.run_id = e.run_id
+               AND p.sequence > ? AND p.sequence < e.sequence
+           )
+         ORDER BY e.sequence DESC`,
+      )
+      .iterate(sessionId, lower, upper, lower);
+  }
+
   history(
     sessionId: string,
     requestId: string,
@@ -751,35 +1193,20 @@ export class SessionStore {
     const last = this.lastSequence(sessionId);
     if (afterSequence > last || (beforeSequence !== undefined && beforeSequence > last + 1))
       throw new DomainError('invalid_cursor', phrase('service:history.cursor'));
-    if (afterSequence > 0) {
-      const size = this.database
-        .prepare(
-          'SELECT COUNT(*) AS count, COALESCE(SUM(octet_length(data)), 0) AS bytes FROM events WHERE session_id = ? AND sequence > ?',
-        )
-        .get(sessionId, afterSequence)!;
-      if (Number(size.count) <= pageEvents && Number(size.bytes) <= pageBytes) {
-        const events = this.events(sessionId, afterSequence);
-        return {
-          session,
-          requestId,
-          mode: 'append',
-          events,
-          firstSequence: events[0]?.sequence ?? 0,
-          lastSequence: last,
-          hasEarlier: false,
-        };
-      }
+    if (afterSequence > 0 && this.fitsHistoryPage(sessionId, afterSequence, last)) {
+      const events = this.events(sessionId, afterSequence);
+      return {
+        session,
+        requestId,
+        mode: 'append',
+        events,
+        firstSequence: events[0]?.sequence ?? 0,
+        lastSequence: last,
+        hasEarlier: false,
+      };
     }
     // Keep a complete run together: a single unusually large run may exceed the soft page budget.
-    const groups = this.database
-      .prepare(
-        `
-      SELECT run_id, MIN(sequence) AS first
-      FROM events WHERE session_id = ? AND sequence > ? AND sequence < ? GROUP BY run_id ORDER BY first DESC LIMIT 1000
-    `,
-      )
-      .all(sessionId, lower, beforeSequence ?? last + 1);
-    // Find recent runs through the covering index; only read sizes until this page is full.
+    const upper = beforeSequence ?? last + 1;
     const sizeOf = this.database.prepare(
       `SELECT COUNT(*) AS count, SUM(octet_length(data)) AS bytes
        FROM events WHERE session_id = ? AND run_id = ? AND sequence > ? AND sequence < ?`,
@@ -787,8 +1214,13 @@ export class SessionStore {
     let first = 0,
       count = 0,
       bytes = 0;
-    for (const group of groups) {
-      const size = sizeOf.get(sessionId, group.run_id, lower, beforeSequence ?? last + 1)!;
+    for (const group of this.historyRuns(sessionId, lower, upper)) {
+      // The sole run is included regardless of size. Avoid scanning it a second time.
+      if (!first && group.first === lower + 1) {
+        first = Number(group.first);
+        break;
+      }
+      const size = sizeOf.get(sessionId, group.run_id, lower, upper)!;
       if (
         first &&
         (count + Number(size.count) > pageEvents || bytes + Number(size.bytes) > pageBytes)
@@ -797,6 +1229,7 @@ export class SessionStore {
       first = Number(group.first);
       count += Number(size.count);
       bytes += Number(size.bytes);
+      if (count >= pageEvents || bytes >= pageBytes) break;
     }
     const events = first ? this.events(sessionId, first - 1, beforeSequence) : [];
     return {
@@ -824,40 +1257,65 @@ export class SessionStore {
     payload: EventPayload,
     createdAt = new Date().toISOString(),
   ): SessionEvent {
+    return this.appendBatch(sessionId, runId, [payload], { createdAt }).events[0];
+  }
+  // The next native input can also consume a one-time notice about a move or a shell change.
+  // Commit that change with the input, its delivery intent and the run that owns it.
+  appendBatch(
+    sessionId: string,
+    runId: string,
+    payloads: EventPayload[],
+    {
+      createdAt = new Date().toISOString(),
+      noticeFor,
+      queued,
+    }: { createdAt?: string; noticeFor?: string; queued?: string } = {},
+  ) {
     const { session } = this.get(sessionId);
-    const event: SessionEvent = {
-      sessionId,
-      runId,
-      sequence: this.lastSequence(sessionId) + 1,
-      createdAt,
-      payload,
-    };
-    if (!stateReadings.has(payload.type)) session.updatedAt = event.createdAt;
-    if (payload.type === 'run.status')
-      session.activeRun = terminalStatuses.has(payload.status)
-        ? null
-        : {
-            id: runId,
-            status: payload.status,
-            connectionId: payload.connectionId,
-            ...(payload.surface ? { surface: payload.surface } : {}),
-            ...(payload.waiting ? { waiting: payload.waiting } : {}),
-            ...(payload.activity ? { activity: payload.activity } : {}),
-            ...(payload.holder ? { holder: payload.holder } : {}),
-          };
     this.database.exec('BEGIN');
     try {
-      this.database
-        .prepare('INSERT INTO events VALUES (?, ?, ?, ?)')
-        .run(sessionId, event.sequence, runId, JSON.stringify(event));
+      const message = payloads.find((item) => item.type === 'message.user');
+      const notice =
+        noticeFor && message && !slashCommand(message.text)
+          ? this.updateNotice(session, noticeFor)
+          : '';
+      // A submitted draft and its history change hands in the same commit. An idle add may
+      // submit immediately, without ever being saved in the queue.
+      if (queued && message?.messageId === queued) {
+        const queue = this.readQueue(sessionId);
+        const items = queue.items.filter((item) => item.id !== queued);
+        if (items.length !== queue.items.length)
+          this.saveQueue(sessionId, { items, paused: queue.paused && !!items.length });
+      }
+      let sequence = this.lastSequence(sessionId);
+      const insert = this.database.prepare('INSERT INTO events VALUES (?, ?, ?, ?)');
+      const events = payloads.map((payload): SessionEvent => {
+        const event = { sessionId, runId, sequence: ++sequence, createdAt, payload };
+        const result = insert.run(sessionId, sequence, runId, JSON.stringify(event));
+        this.preserveReadings(result, payload);
+        if (!stateReadings.has(payload.type)) session.updatedAt = createdAt;
+        if (payload.type === 'run.status')
+          session.activeRun = terminalStatuses.has(payload.status)
+            ? null
+            : {
+                id: runId,
+                status: payload.status,
+                connectionId: payload.connectionId,
+                ...(payload.surface ? { surface: payload.surface } : {}),
+                ...(payload.waiting ? { waiting: payload.waiting } : {}),
+                ...(payload.activity ? { activity: payload.activity } : {}),
+                ...(payload.holder ? { holder: payload.holder } : {}),
+              };
+        return event;
+      });
       this.save(session);
       this.database.exec('COMMIT');
+      return { events, notice };
     } catch (error) {
-      this.database.exec('ROLLBACK');
       this.known.delete(sessionId);
+      if (this.database.isTransaction) this.database.exec('ROLLBACK');
       throw error;
     }
-    return event;
   }
 
   delete(sessionId: string): void {
@@ -866,6 +1324,7 @@ export class SessionStore {
       throw new DomainError('run_active', phrase('service:session.deleteRunActive'));
     this.database.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
     this.known.delete(sessionId);
+    this.queues.delete(sessionId);
   }
   configure(
     sessionId: string,
@@ -912,7 +1371,8 @@ export class SessionStore {
   // directory Claude Code works in for it, unless the other directory has one already. A directory that is a
   // project already takes the moved one in, keeping its own name if it has one.
   moveProject(from: string, to: string, device: Device) {
-    const members = this.list().filter(
+    const sessions = this.list();
+    const members = sessions.filter(
       (session) =>
         pathKey(session.projectPath) === pathKey(from) &&
         // Before computers were told apart they were all Windows ones, and one of them takes those over.
@@ -927,6 +1387,25 @@ export class SessionStore {
           'UPDATE OR IGNORE native_roots SET path_key = ? WHERE device_id = ? AND path_key = ?',
         )
         .run(pathKey(to), device.id, pathKey(from));
+      // Its memory goes along too, and so do the sessions that chose it.
+      this.database
+        .prepare(
+          'UPDATE OR IGNORE project_memory SET path_key = ? WHERE device_id = ? AND path_key = ?',
+        )
+        .run(pathKey(to), device.id, pathKey(from));
+      // Broadcast members in their original order, then other sessions that chose this memory.
+      // A member can be in both sets; the move below supplies its final state.
+      const changed = new Map(members.map((session) => [session.id, session]));
+      for (const session of sessions)
+        if (
+          session.memory?.device === device.id &&
+          session.memory.path !== to &&
+          pathKey(session.memory.path) === pathKey(from)
+        ) {
+          session.memory = { device: device.id, path: to };
+          this.save(session);
+          changed.set(session.id, session);
+        }
       // The project's row moves where it is, and so keeps its place among projects made in the same moment. Into a
       // folder that is a project already, it joins that one, which takes its name if it has none.
       if (pathKey(to) !== pathKey(from) && this.isProject(device.id, to)) {
@@ -946,12 +1425,13 @@ export class SessionStore {
           )
           .run(pathKey(to), to, device.id, pathKey(from));
       this.register(device, to);
-      const moved = members.map((session) => this.move(session.id, to, device));
+      for (const { id } of members) changed.set(id, this.move(id, to, device));
       this.database.exec('COMMIT');
-      return moved;
+      return [...changed.values()];
     } catch (error) {
-      this.database.exec('ROLLBACK');
-      for (const member of members) this.known.delete(member.id);
+      // Sessions outside the project may have changed their memory reference too.
+      this.known.clear();
+      if (this.database.isTransaction) this.database.exec('ROLLBACK');
       throw error;
     }
   }
@@ -959,9 +1439,10 @@ export class SessionStore {
   // sessions. A session without a project has a folder of its own there, and so a directory of its own here.
   private rootFor(device: Device, path: string) {
     const key = pathKey(path);
-    this.database
+    const result = this.database
       .prepare('INSERT OR IGNORE INTO native_roots VALUES (?, ?, ?)')
       .run(device.id, key, randomUUID());
+    this.preserveReadings(result);
     const row = this.database
       .prepare('SELECT root FROM native_roots WHERE device_id = ? AND path_key = ?')
       .get(device.id, key)!;
@@ -983,16 +1464,38 @@ export class SessionStore {
   }
   // A computer goes by the name it last signed in with, in every session that is on it and in its projects.
   named(device: Device) {
-    this.database
-      .prepare('UPDATE projects SET device = ? WHERE device_id = ?')
-      .run(JSON.stringify(device), device.id);
-    const changed: Session[] = [];
-    for (const session of this.list())
-      if (session.device?.id === device.id && session.device.name !== device.name) {
+    const record = JSON.stringify(device);
+    const stamp = this.stamp();
+    if (this.lastName?.device === record && sameStamp(stamp, this.lastName.stamp)) return [];
+    let changed: Session[] = [];
+    this.database.exec('SAVEPOINT name_device');
+    try {
+      this.database
+        .prepare('UPDATE projects SET device = ? WHERE device_id = ? AND device <> ?')
+        .run(record, device.id, record);
+      changed = this.database
+        .prepare(
+          `SELECT metadata, data FROM sessions LEFT JOIN queues ON session_id = id WHERE json_extract(metadata, '$.device.id') = ?
+          AND json_extract(metadata, '$.device.name') IS NOT ?`,
+        )
+        .all(device.id, device.name)
+        .map(listed)
+        .filter((session) => session.device?.name !== device.name)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      for (const session of changed) {
         session.device = device;
         this.save(session);
-        changed.push(session);
       }
+      this.database.exec('RELEASE name_device');
+    } catch (error) {
+      for (const session of changed) this.known.delete(session.id);
+      if (this.database.isTransaction)
+        this.database.exec('ROLLBACK TO name_device; RELEASE name_device');
+      throw error;
+    }
+    // Only cache the check against its original snapshot, and never a pending rename.
+    if (stamp) this.lastName = { stamp, device: record };
+    else for (const session of changed) this.known.delete(session.id);
     return changed;
   }
   // How Claude's commands run on a computer: the shells its SSH service last said it has, and the one of them the
@@ -1011,7 +1514,8 @@ export class SessionStore {
   equip(deviceId: string, shells: DeviceShell[]) {
     this.database
       .prepare(
-        'INSERT INTO device_shells VALUES (?, ?, NULL) ON CONFLICT(device_id) DO UPDATE SET shells = excluded.shells',
+        `INSERT INTO device_shells VALUES (?, ?, NULL) ON CONFLICT(device_id)
+        DO UPDATE SET shells = excluded.shells WHERE device_shells.shells <> excluded.shells`,
       )
       .run(deviceId, JSON.stringify(shells));
   }
@@ -1081,12 +1585,23 @@ export class SessionStore {
     if (shell) said.shell = shell;
     this.save(session);
   }
+  // Claude Code dispatches slash commands from the first word of the prompt. Keep any pending
+  // change to the session's project or device for the next regular message.
+  nativePrompt(sessionId: string, server: string, text: string) {
+    if (slashCommand(text)) return text.trimStart();
+    return this.notice(sessionId, server) + text;
+  }
   // The text that tells Claude what its system prompt no longer has right, to go in front of the user's next
   // message: a project directory or a computer other than the one it knows, from the prompt or from an earlier
   // notice, or other shells, or another one the user prefers. It is given out once. `server` is the device ID of
   // the sessions the service itself owns, whose project is on this server.
   notice(sessionId: string, server: string) {
     const { session } = this.get(sessionId);
+    const notice = this.updateNotice(session, server);
+    if (notice) this.save(session);
+    return notice;
+  }
+  private updateNotice(session: Session, server: string) {
     const said = session.prompt;
     if (!said || said.compacted) return '';
     this.nameShells(session);
@@ -1108,7 +1623,6 @@ export class SessionStore {
       shells: execution.shells,
       ...(execution.shell ? { shell: execution.shell } : {}),
     };
-    this.save(session);
     const paths = `The project directory is now ${JSON.stringify(session.projectPath)} (it was ${JSON.stringify(known.projectPath)}).`;
     if (here)
       return wasHere
@@ -1185,15 +1699,23 @@ export class SessionStore {
     this.save(session);
     return session;
   }
-  renameNative(sessionId: string, title: string) {
+  // The title the CLI gives the session: one it wrote itself, or (`byUser`) one the user gave it there, after which the
+  // title is automatic no more. Unlike a rename from a window, it comes while the session runs.
+  renameNative(sessionId: string, title: string, byUser = false) {
     const { session } = this.get(sessionId);
     session.title = title;
+    if (byUser) session.autoTitle = false;
     this.save(session);
     return session;
   }
   private save(session: Session) {
-    const record = JSON.stringify(session);
-    this.database.prepare('UPDATE sessions SET metadata = ? WHERE id = ?').run(record, session.id);
+    // What is queued is read from the queue each time, never kept with the session.
+    const { queued: _, ...kept } = session;
+    const record = JSON.stringify(kept);
+    const result = this.database
+      .prepare('UPDATE sessions SET metadata = ? WHERE id = ?')
+      .run(record, session.id);
+    this.preserveReadings(result);
     const entry = this.known.get(session.id);
     if (entry) entry.record = record;
   }

@@ -12,6 +12,9 @@ export type Notice = {
   body: string;
   sessionId?: string;
   settingsSection?: 'mcp';
+  bgService?: { deviceId?: string; name: string };
+  // The project whose memory dialog the notice opens.
+  memory?: { deviceId: string; path: string };
   at: number;
   read: boolean;
 };
@@ -19,8 +22,16 @@ export type Notifications = {
   notices: Notice[];
   unread: number;
   // Reports something that happened outside the session list: a lost connection, a task that was not sent,
-  // or a local MCP failure on this computer.
-  push: (notice: Pick<Notice, 'kind' | 'title' | 'body' | 'sessionId' | 'settingsSection'>) => void;
+  // a local MCP failure, an unexpected background service exit (`external` keeps it even while viewing that session),
+  // or a project's memory that its remote has it share. The last only waits in the list, with no system notification.
+  push: (
+    notice: Pick<
+      Notice,
+      'kind' | 'title' | 'body' | 'sessionId' | 'settingsSection' | 'bgService' | 'memory'
+    > & {
+      external?: boolean;
+    },
+  ) => void;
   markRead: () => void;
   clear: () => void;
   // Mutes a session in every window and for the service's plugins, or lets it be heard again.
@@ -36,7 +47,7 @@ export type NoticeDecision = 'drop' | 'quiet' | 'notify';
 // - 'quiet': the session's computer is silenced here — keep it in the bell list already read, without alerting.
 // - 'notify': add it unread to the bell list and raise a system notification when the window is not in front.
 export function decideNotice(
-  notice: Pick<Notice, 'kind' | 'sessionId'>,
+  notice: Pick<Notice, 'kind' | 'sessionId'> & { external?: boolean },
   prefs: Prefs['notify'],
   sessions: readonly Session[],
   { away, viewing }: { away: boolean; viewing: string | null },
@@ -46,7 +57,7 @@ export function decideNotice(
     ? sessions.find((item) => item.id === notice.sessionId)
     : undefined;
   if (session?.muted) return 'drop';
-  if (!away && notice.sessionId && notice.sessionId === viewing) return 'drop';
+  if (!away && !notice.external && notice.sessionId && notice.sessionId === viewing) return 'drop';
   if (session?.device?.id && prefs.quietDevices.includes(session.device.id)) return 'quiet';
   return 'notify';
 }
@@ -71,6 +82,39 @@ export function markQuietDeviceNoticesRead(
     : notices;
 }
 
+// ProxyClient replaces the directory on a session change. Fragments and progress publish other
+// state with the same directory, and need no run comparison. Each connection starts afresh.
+export function watchRuns(
+  client: ProxyClient,
+  changed: (session: Session, before: Session['activeRun']) => void,
+) {
+  let directory: Session[] | undefined;
+  let previous = new Map<string, Session['activeRun']>();
+  const inspect = () => {
+    const { sessions, status } = client.state;
+    if (status !== 'connected') {
+      directory = undefined;
+      previous.clear();
+      return;
+    }
+    if (sessions === directory) return;
+    const runs = new Map<string, Session['activeRun']>();
+    for (const session of sessions) {
+      const now = session.activeRun;
+      if (now) runs.set(session.id, now);
+      else runs.delete(session.id);
+      if (!directory) continue;
+      const before = previous.get(session.id) ?? null;
+      if (before !== now && now?.surface !== 'terminal' && before?.surface !== 'terminal')
+        changed(session, before);
+    }
+    previous = runs;
+    directory = sessions;
+  };
+  inspect();
+  return client.subscribe(inspect);
+}
+
 // Watches every session's run for the moments that need the user — it ended, or it waits for an answer — and
 // tells them: in the bell's list, and through the system's own notification when the window is not in front.
 // The session being read in a focused window says it already and raises neither, and what the list holds
@@ -93,18 +137,20 @@ export function useNotifications(client: ProxyClient, viewing: () => string | nu
       });
       if (decision === 'drop') return;
       const quiet = decision === 'quiet';
+      const { external: _external, ...stored } = notice;
       setNotices((current) =>
-        [{ ...notice, id: crypto.randomUUID(), at: Date.now(), read: quiet }, ...current].slice(
+        [{ ...stored, id: crypto.randomUUID(), at: Date.now(), read: quiet }, ...current].slice(
           0,
           kept,
         ),
       );
-      if (elsewhere && !quiet)
+      if (elsewhere && !quiet && notice.kind !== 'memory')
         void window.desktop?.notify({
           title: notice.title,
           body: notice.body,
           sessionId: notice.sessionId ?? null,
           ...(notice.settingsSection ? { settingsSection: notice.settingsSection } : {}),
+          ...(notice.bgService ? { bgService: notice.bgService } : {}),
           silent: !prefs.sound,
           attention: notice.kind === 'approval' || notice.kind === 'question',
         });
@@ -173,36 +219,6 @@ export function useNotifications(client: ProxyClient, viewing: () => string | nu
   }, [client]);
 
   useEffect(() => {
-    let previous = new Map<string, Session['activeRun']>();
-    let known = false;
-    const inspect = () => {
-      const { sessions, status } = client.state;
-      if (status !== 'connected') {
-        known = false;
-        return;
-      }
-      const runs = new Map(sessions.map((session) => [session.id, session.activeRun]));
-      // The first directory after connecting is the starting point, not a change.
-      if (known)
-        for (const session of sessions) {
-          const before = previous.get(session.id);
-          const now = session.activeRun;
-          if (now?.surface === 'terminal' || before?.surface === 'terminal') continue;
-          if (now?.status === 'awaiting_approval' && before?.status !== 'awaiting_approval')
-            waiting(session);
-          // Claude's turn is over once only background tasks go on; their ending without another turn is no news.
-          if (now?.waiting === 'background' && before && before.waiting !== 'background')
-            push({
-              kind: 'done',
-              title: t('nav:notice.taskDone'),
-              body: session.title,
-              sessionId: session.id,
-            });
-          if (before && !now && before.waiting !== 'background') ended(session, before.id);
-        }
-      previous = runs;
-      known = true;
-    };
     // The run's last events are merged into the store a moment after the session itself changes.
     const later = (report: () => void) => setTimeout(report, 200);
     const waiting = (session: Session) => {
@@ -245,8 +261,20 @@ export function useNotifications(client: ProxyClient, viewing: () => string | nu
             sessionId: session.id,
           });
       });
-    inspect();
-    return client.subscribe(inspect);
+    return watchRuns(client, (session, before) => {
+      const now = session.activeRun;
+      if (now?.status === 'awaiting_approval' && before?.status !== 'awaiting_approval')
+        waiting(session);
+      // Claude's turn is over once only background tasks go on; their ending without another turn is no news.
+      if (now?.waiting === 'background' && before && before.waiting !== 'background')
+        push({
+          kind: 'done',
+          title: t('nav:notice.taskDone'),
+          body: session.title,
+          sessionId: session.id,
+        });
+      if (before && !now && before.waiting !== 'background') ended(session, before.id);
+    });
   }, [client, push]);
   // What a `ccdt` terminal's Claude does is seen by the service alone, which tells when it has said what it had to or
   // waits for a choice there, unless that terminal is in front of the user.

@@ -8,7 +8,7 @@ import {
   terminalEnvironment,
 } from '../src/native-terminal.ts';
 import { completeOnboarding } from '../src/native-onboarding.ts';
-import { nativeContext } from '../src/claude.ts';
+import { nativeContext, nativeTitle, renamedInCli, terminalTitle } from '../src/claude.ts';
 import { SessionStore } from '../src/store.ts';
 import { NativeLogin, parseAccountStatus } from '../src/native-account.ts';
 import { loginExpiryWarnings } from '../src/login-expiry.ts';
@@ -20,7 +20,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zhOf } from './fixtures/zh.ts';
 
-function fixture(screen?: { detached: () => void }, status?: (activity: TerminalActivity) => void) {
+function fixture(
+  screen?: { detached: () => void },
+  status?: (activity: TerminalActivity) => void,
+  sent?: () => void,
+) {
   let onData!: (text: string) => void, onExit!: (event: { exitCode: number }) => void;
   let paused = 0,
     resumed = 0,
@@ -59,7 +63,10 @@ function fixture(screen?: { detached: () => void }, status?: (activity: Terminal
     'claude',
     [],
     { cwd: '.', cols: 80, rows: 24, env: {}, ...(screen ? { screen } : {}), status },
-    (text, bytes) => output.push({ text, bytes }),
+    (text, bytes) => {
+      output.push({ text, bytes });
+      sent?.();
+    },
     () => {},
     spawn,
   );
@@ -69,6 +76,7 @@ function fixture(screen?: { detached: () => void }, status?: (activity: Terminal
     input,
     sizes,
     data: (text: string) => onData(text),
+    exit: () => onExit({ exitCode: 0 }),
     counts: () => ({ paused, resumed, killed }),
   };
 }
@@ -86,17 +94,75 @@ test('only the latest still-attached screen may publish its snapshot', async () 
   await f.terminal.close();
 });
 
+test('live output during a screen capture appears once, and exit cancels an unfinished capture', async () => {
+  const f = fixture({ detached() {} });
+  f.terminal.detach();
+  f.data('before');
+  const attach = f.terminal.attach(80, 24);
+  f.data('after\x1b[>1u');
+  await attach;
+  const shown = f.output.map(({ text }) => text).join('');
+  assert.ok(shown.endsWith('beforeafter\x1b[>1u'));
+  f.output.length = 0;
+  const interrupted = f.terminal.attach(80, 24);
+  f.exit();
+  await Promise.all([interrupted, f.terminal.closed]);
+  assert.deepEqual(f.output, []);
+});
+
+test('a restored screen larger than the window precedes every following write', async () => {
+  const f = fixture({ detached() {} });
+  f.terminal.detach();
+  f.terminal.resize(400, 24);
+  const screen = 'X'.repeat(300000);
+  f.data(screen);
+  await f.terminal.attach(400, 24);
+  assert.equal(f.terminal.paused, true);
+  const outstanding = f.terminal.outstanding;
+  f.terminal.acknowledge(outstanding + 1);
+  assert.equal(f.terminal.outstanding, outstanding);
+  f.data('live');
+  while (f.terminal.outstanding) {
+    assert.ok(f.terminal.outstanding <= 128 * 1024);
+    f.terminal.acknowledge(f.terminal.outstanding);
+  }
+  const shown = f.output.map(({ text }) => text).join('');
+  assert.ok(shown.endsWith(screen + 'live'));
+  assert.deepEqual(f.counts(), { paused: 1, resumed: 1, killed: 0 });
+  await f.terminal.close();
+});
+
+test('detaching while forwarding a frame stops that window immediately', async () => {
+  const f = fixture(undefined, undefined, () => f.terminal.detach());
+  f.data('x'.repeat(256 * 1024));
+  assert.equal(f.output.length, 1);
+  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.terminal.paused, false);
+  await f.terminal.close();
+});
+
 test('native terminal forwards exact UTF-8 data with bounded frames and pauses until rendering is acknowledged', async () => {
   const f = fixture();
-  const text = '中文🙂'.repeat(20000);
+  const text = 'a' + '中文🙂'.repeat(200000);
   f.data(text);
-  assert.equal(f.output.map((frame) => frame.text).join(''), text);
-  assert.ok(
-    f.output.every((frame) => frame.bytes === Buffer.byteLength(frame.text) && frame.bytes < 65536),
-  );
+  assert.ok(f.terminal.outstanding <= 128 * 1024);
   assert.equal(f.counts().paused, 1);
   assert.throws(() => f.terminal.acknowledge(f.terminal.outstanding + 1), /Invalid/);
-  f.terminal.acknowledge(f.terminal.outstanding);
+  for (let i = 0; i < f.output.length; i++) {
+    assert.ok(f.terminal.outstanding <= 128 * 1024);
+    f.terminal.acknowledge(f.output[i].bytes);
+  }
+  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.output.map((frame) => frame.text).join(''), text);
+  assert.ok(
+    f.output.every(
+      (frame) =>
+        frame.bytes === Buffer.byteLength(frame.text) &&
+        frame.bytes < 65536 &&
+        Buffer.from(frame.text).toString() === frame.text,
+    ),
+  );
+  assert.equal(f.counts().paused, 1);
   assert.equal(f.counts().resumed, 1);
   f.terminal.write('/config\r');
   f.terminal.resize(80, 24);
@@ -108,6 +174,95 @@ test('native terminal forwards exact UTF-8 data with bounded frames and pauses u
   f.data('late');
   assert.equal(f.counts().killed, 1);
   assert.equal(f.output.map((frame) => frame.text).join(''), text);
+});
+
+test('a final PTY read drains in order before exit, including data already on its way at pause', async () => {
+  const f = fixture();
+  const burst = 'a'.repeat(384 * 1024);
+  f.data(burst);
+  f.data('尾帧');
+  f.exit();
+  let closed = false;
+  void f.terminal.closed.then(() => (closed = true));
+  await delay(0);
+  assert.equal(closed, false);
+  while (f.terminal.outstanding) {
+    assert.ok(f.terminal.outstanding <= 128 * 1024);
+    f.terminal.acknowledge(f.terminal.outstanding);
+  }
+  await f.terminal.closed;
+  assert.equal(f.output.map(({ text }) => text).join(''), burst + '尾帧');
+  assert.equal(f.counts().resumed, 0);
+});
+
+test('close drains for a connected reader but detach releases an exited or closing terminal immediately', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const burst = 'x'.repeat(256 * 1024);
+  const connected = fixture();
+  connected.data(burst);
+  const closing = connected.terminal.close();
+  await Promise.resolve();
+  connected.terminal.acknowledge(connected.terminal.outstanding);
+  await closing;
+  assert.equal(connected.output.map(({ text }) => text).join(''), burst);
+  for (const afterExit of [true, false]) {
+    const f = fixture();
+    f.data(burst);
+    const ended = f.terminal.close();
+    if (afterExit) await Promise.resolve();
+    f.terminal.detach();
+    await ended;
+    assert.equal(f.terminal.outstanding, 0);
+    assert.equal(f.counts().killed, 1);
+  }
+  t.mock.timers.tick(30001);
+});
+
+test('silence also ends a terminal without a screen and releases a final unclaimed window', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const exited of [true, false]) {
+    const f = fixture();
+    f.data('x'.repeat(256 * 1024));
+    if (exited) f.exit();
+    t.mock.timers.tick(30001);
+    await f.terminal.closed;
+    assert.equal(f.counts().killed, exited ? 0 : 1);
+    assert.equal(f.terminal.outstanding, 0);
+  }
+});
+
+test('a reader missing the tail of an exited terminal is told it stalled', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let stalled = 0;
+  const f = fixture({ detached: () => stalled++ });
+  f.data('x'.repeat(256 * 1024));
+  f.exit();
+  t.mock.timers.tick(30_001);
+  await f.terminal.closed;
+  assert.equal(stalled, 1);
+  assert.equal(f.terminal.outstanding, 0);
+});
+
+test('a paused terminal waits for silence, releases stalled output and restores the current screen', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let detached = 0;
+  const f = fixture({ detached: () => detached++ });
+  f.data('x'.repeat(200000) + '最后一屏');
+  t.mock.timers.tick(20000);
+  f.terminal.acknowledge(f.output[0].bytes);
+  t.mock.timers.tick(20000);
+  assert.equal(detached, 0);
+  t.mock.timers.tick(10001);
+  assert.equal(detached, 1);
+  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.counts().resumed, 1);
+  f.output.length = 0;
+  const attach = f.terminal.attach(80, 24);
+  t.mock.timers.tick(1);
+  await attach;
+  const shown = f.output.map(({ text }) => text).join('');
+  assert.ok(shown.includes('最后一屏'));
+  await f.terminal.close();
 });
 
 // As CLI 2.1.321 reports itself through OSC 7501 once its question is answered: idle at start, working on a prompt,
@@ -169,8 +324,9 @@ test('a terminal that keeps running shows its current screen and title to a clie
   await delay(20);
   assert.equal(f.output.at(-1)!.text, '之后，再之后');
   // Acknowledgments of what was sent before an attach may still come; they do not fail the terminal.
+  const outstanding = f.terminal.outstanding;
   f.terminal.acknowledge(10 ** 6);
-  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.terminal.outstanding, outstanding);
   assert.equal(detached, 0);
   await f.terminal.close();
 });
@@ -194,17 +350,17 @@ test('a terminal launches the official CLI directly with remote guidance and no 
   );
   assert.ok(args.includes('--append-system-prompt'));
   assert.ok(args.some((arg) => arg.includes('D:\\\\项目')));
-  // The help is readable without asking where the build put it.
-  assert.ok(!args.includes('--add-dir'));
+  // The help is named in the prompt and read through a rule in the settings (see terminalSettings), never added as a
+  // working directory, which a terminal's CLI would ask about each time.
   const helped = terminalArguments(
     { executable: '/native/claude', help: '/app/apps/server/help' },
     { id: 's', projectPath: 'D:\\test', permissionMode: 'auto' } as Session,
     own,
   );
-  assert.deepEqual(helped.slice(helped.indexOf('--add-dir'), helped.indexOf('--add-dir') + 2), [
-    '--add-dir',
-    '/app/apps/server/help',
-  ]);
+  assert.ok(
+    helped[helped.indexOf('--append-system-prompt') + 1]!.includes('/app/apps/server/help'),
+  );
+  for (const launched of [args, helped]) assert.ok(!launched.includes('--add-dir'));
   assert.ok(args.some((arg) => arg.includes('ssh device-pwsh')));
   assert.ok(args.includes('provider'));
   assert.ok(args.includes('high'));
@@ -258,6 +414,21 @@ test('a terminal resumes its session or creates it under the session ID, with it
     execution,
   });
   assert.deepEqual(created.slice(0, 2), ['--session-id', session.id]);
+  // A session the user named starts by that name, written to the CLI's record; one of an automatic title, or one
+  // that has a record already, is left to the CLI.
+  const named = { ...session, title: '-我起的名字' };
+  const start = { resume: false, settingsPath: '/t.json', execution };
+  assert.equal(terminalArguments(options, named, start)[2], '--name=-我起的名字');
+  assert.ok(
+    !terminalArguments(options, { ...named, autoTitle: true }, start)
+      .join()
+      .includes('--name'),
+  );
+  assert.ok(
+    !terminalArguments(options, named, { ...start, resume: true })
+      .join()
+      .includes('--name'),
+  );
 });
 
 test('a terminal never passes for an SDK process, whatever the service inherited', () => {
@@ -489,6 +660,76 @@ test('a terminal that ends says the native session is on record, in the page a c
   assert.equal(nativeContext(session.id, undefined).persisted, false);
 });
 
+test("a terminal's turn gives the session the title its CLI wrote, while the title is automatic and only when it changes", () => {
+  const info = (summary: string) =>
+    ({ sessionId: randomUUID(), summary, lastModified: Date.now() }) as never;
+  const placeholder = { title: '新会话', autoTitle: true };
+  // A session used only in a terminal keeps its placeholder no more once a turn of it ends.
+  assert.deepEqual(terminalTitle(placeholder, info('  修好会话的自动命名  ')), {
+    type: 'native.title',
+    title: '修好会话的自动命名',
+  });
+  // Told once: the next turn with the same title says nothing, a new one is told again.
+  assert.equal(
+    terminalTitle({ title: '修好会话的自动命名', autoTitle: true }, info('修好会话的自动命名')),
+    undefined,
+  );
+  assert.equal(
+    terminalTitle({ title: '修好会话的自动命名', autoTitle: true }, info('终端会话的标题'))?.title,
+    '终端会话的标题',
+  );
+  // A title the user gave stays; a record with no title yet, or none at all, leaves the placeholder.
+  assert.equal(terminalTitle({ title: '我的标题', autoTitle: false }, info('别的标题')), undefined);
+  assert.equal(terminalTitle(placeholder, info('   ')), undefined);
+  assert.equal(terminalTitle(placeholder, undefined), undefined);
+  // Read as a chat run's is, within the protocol's bound.
+  assert.equal(nativeTitle(info('题'.repeat(200)))?.title.length, 120);
+});
+
+test("a name given with /rename in the terminal is the session's from then on, as one given in a window is", () => {
+  const info = (customTitle?: string) =>
+    ({
+      sessionId: randomUUID(),
+      summary: customTitle ?? '它自己写的标题',
+      lastModified: 0,
+      customTitle,
+    }) as never;
+  // Whatever the title was: one the user gave in a window too.
+  assert.deepEqual(renamedInCli({ title: '窗口里起的名字' }, info('  终端里起的名字  ')), {
+    type: 'native.title',
+    title: '终端里起的名字',
+  });
+  // A window's rename is written to the record: read back, it is no news. Nor is a record nobody named.
+  assert.equal(renamedInCli({ title: '窗口里起的名字' }, info('窗口里起的名字')), undefined);
+  assert.equal(renamedInCli({ title: '新会话' }, info()), undefined);
+  assert.equal(renamedInCli({ title: '新会话' }, undefined), undefined);
+
+  // The session keeps it: the title is automatic no more, so the CLI's own title does not take its place.
+  const directory = mkdtempSync(join(tmpdir(), 'cc-desk-tunnel-renamed-'));
+  const store = new SessionStore(directory);
+  try {
+    const session = store.create(
+      randomUUID(),
+      '新会话',
+      'D:\\项目',
+      {
+        id: randomUUID(),
+        name: '台式机',
+      },
+      false,
+      true,
+    );
+    assert.equal(store.renameNative(session.id, '它自己写的标题').autoTitle, true);
+    const renamed = store.renameNative(session.id, '终端里起的名字', true);
+    assert.equal(renamed.title, '终端里起的名字');
+    assert.equal(renamed.autoTitle, false);
+    assert.equal(terminalTitle(renamed, info()), undefined);
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 // As tried against CLI 2.1.321: a line written whole shows and is sent as one typed; several lines go in as a terminal
 // pastes them, which the CLI shows as it shows text pasted; Enter comes after, by itself.
 test("a window's message is entered in the CLI as typed or pasted, then sent", async () => {
@@ -507,6 +748,13 @@ test("a window's message is entered in the CLI as typed or pasted, then sent", a
   await f.terminal.close();
 });
 
+test('a message stays out of shell mode even when cleaning reveals a leading !', async () => {
+  const f = fixture();
+  await Promise.all(['!hello', '\x07!hello', '/help'].map((text) => f.terminal.submit(text)));
+  assert.deepEqual(f.input, [' !hello', '\r', ' !hello', '\r', '/help', '\r']);
+  await f.terminal.close();
+});
+
 test('terminal messages remain separate and a newly waiting CLI does not receive Enter', async () => {
   const f = fixture(undefined, () => {});
   await Promise.all([f.terminal.submit('one'), f.terminal.submit('two')]);
@@ -520,8 +768,8 @@ test('terminal messages remain separate and a newly waiting CLI does not receive
   await assert.rejects(f.terminal.submit('late'), { code: 'terminal_inactive' });
 });
 
-// As CLI 2.1.321 draws them: its prompt between two rules, empty, with a dimmed hint, or with something typed; the
-// model picker, the history search and the shell's ! in its place; the transcript under a dimmed rule.
+// As CLI 2.1.321 and 2.1.346 draw them: its prompt between two rules, empty, with a dimmed hint, or with something
+// typed; the model picker, the history search and the shell's ! in its place; the transcript under a dimmed rule.
 test('a window sends to the CLI only while its prompt is there and empty', async () => {
   const f = fixture({ detached() {} });
   const rule = '─'.repeat(80);
@@ -535,9 +783,15 @@ test('a window sends to the CLI only while its prompt is there and empty', async
     await draw('● 收到', rule, '❯ \x1b[2mTry "fix lint errors"\x1b[22m', rule, below),
     true,
   );
+  // A session with a name has it at the right of the upper rule.
+  const named = `${'─'.repeat(66)} 修复登录 ─`;
+  assert.equal(await draw('● 收到', named, '❯ ', rule, below), true);
+  assert.equal(await draw(named, '❯ 写了一半', rule, below), false);
+  assert.equal(await f.terminal.atPrompt(false), true);
   assert.equal(await draw('● 收到', rule, '❯ 写了一半', rule, below), false);
   assert.equal(await draw(rule, '❯ ', '  第二行', rule, below), false);
   assert.equal(await draw(rule, '! ', rule, '  ! for shell mode'), false);
+  assert.equal(await f.terminal.atPrompt(false), false);
   assert.equal(
     await draw(
       '   Select model',

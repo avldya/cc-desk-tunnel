@@ -6,13 +6,13 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, createWebSocketStream } from 'ws';
 import ssh2 from 'ssh2';
 import type { SFTPWrapper } from 'ssh2';
 import { FILES_TARGET_ENV, PROTOCOL_VERSION, TUNNEL_CLOSE } from '@cc-desk-tunnel/protocol';
 import { createProxyServer } from '../src/server.ts';
 import { FileService, hostKey, sftpPath } from '../src/files.ts';
+import { take } from './fixtures/wait.ts';
 
 // OpenSSH's SFTP server, as the service finds it; on Windows Git's, as the service run from source there does.
 // (Windows' own OpenSSH build only runs under its sshd.)
@@ -57,14 +57,7 @@ async function fixture(t: TestContext, landlock = false, sftp: string[] | null =
     const control = await socket();
     const messages: Message[] = [];
     control.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
-    const next = async (type: string) => {
-      for (let attempt = 0; attempt < 600; attempt++) {
-        const index = messages.findIndex((message) => message.type === type);
-        if (index >= 0) return messages.splice(index, 1)[0]!;
-        await delay(5);
-      }
-      throw new Error(`No ${type}: ${JSON.stringify(messages)}`);
-    };
+    const next = (type: string) => take(messages, (message) => message.type === type, type);
     control.send(
       JSON.stringify({
         type: 'auth',
@@ -263,8 +256,11 @@ test(
 // ssh2 1.17 cannot read about one in 256 of the Ed25519 keys it makes, and a file service started with one such
 // would refuse every panel until a restart.
 test('the file service starts with a host key ssh2 can read, every time', () => {
-  for (let made = 0; made < 2000; made++)
-    assert.ok(!(ssh2.utils.parseKey(hostKey()) instanceof Error));
+  for (let made = 0; made < 2000; made++) {
+    const key = hostKey();
+    assert.equal(key.isPrivateKey(), true);
+    assert.equal(ssh2.utils.parseKey(key), key);
+  }
 });
 
 test('the service SFTP server is confined by an isolated Python, kept from the service configuration too', async (t) => {

@@ -17,11 +17,11 @@
   ],
   "scripts": {
     "doctor": "node scripts/doctor.mjs",
-    "check": "node scripts/check.mjs",
+    "check": "node scripts/check.mjs && node formal/protocol-policy.mjs",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "node --test apps/server/test/*.test.ts packages/i18n/test/*.test.mjs packages/protocol/test/*.test.ts apps/desktop/test-main/*.test.mjs apps/cli/test/*.test.mjs",
+    "test": "node --test --test-timeout=60000 apps/server/test/*.test.ts packages/i18n/test/*.test.mjs packages/protocol/test/*.test.ts apps/desktop/test-main/*.test.mjs apps/cli/test/*.test.mjs",
     "pretest:ui": "npm run build",
     "test:ui": "playwright test",
     "dev": "node scripts/dev.mjs",
@@ -53,6 +53,12 @@
     "node-pty@1.1.0": true
   },
   "overrides": {
-    "katex": "0.19.0"
+    "katex": "0.19.0",
+    "@electron/rebuild": {
+      "node-gyp": "13.2.0"
+    },
+    "app-builder-lib": {
+      "tar": "8.1.8"
+    }
   }
 }

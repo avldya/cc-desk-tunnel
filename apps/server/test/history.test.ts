@@ -219,6 +219,84 @@ test('the event limit also pages runs with only small state readings', (t) => {
   assert.deepEqual([...earlier.events, ...page.events], store.snapshot(session.id).events);
 });
 
+test('interleaved runs are ordered by their first event inside the requested range, even with holes', (t) => {
+  const { store, session } = fixture(t);
+  const repeated = randomUUID();
+  for (const [index, size] of [120, 100, 180, 200, 100].entries())
+    store.append(session.id, index === 0 || index === 3 ? repeated : randomUUID(), {
+      type: 'native.notice',
+      text: 'x'.repeat(size * 1024),
+    });
+
+  function checkPages() {
+    const all = store.snapshot(session.id).events;
+    const page = store.history(session.id, randomUUID());
+    // The late event of the oldest run is still part of the contiguous suffix.
+    assert.deepEqual(page.events, all.slice(1));
+    assert.equal(page.firstSequence, all[1].sequence);
+    assert.equal(page.lastSequence, all[4].sequence);
+    assert.equal(page.hasEarlier, true);
+    // A gap of just four events still exceeds the byte budget.
+    assert.equal(store.history(session.id, randomUUID(), all[0].sequence).mode, 'replace');
+    assert.equal(store.history(session.id, randomUUID(), all[1].sequence).mode, 'append');
+    const clipped = store.history(
+      session.id,
+      randomUUID(),
+      0,
+      all[4].sequence + 1,
+      all[0].sequence,
+    );
+    assert.deepEqual(clipped.events, all.slice(2));
+    assert.equal(clipped.hasEarlier, true);
+    const earlier = store.history(session.id, randomUUID(), 0, all[3].sequence);
+    assert.deepEqual(earlier.events, all.slice(0, 3));
+    assert.equal(earlier.hasEarlier, false);
+  }
+
+  checkPages();
+  // The same range with gaps large enough to take the backwards index walk.
+  store.database.exec('BEGIN');
+  store.database
+    .prepare(
+      `UPDATE events SET sequence = sequence * 1000, data = json_set(data, '$.sequence', sequence * 1000)
+       WHERE session_id = ?`,
+    )
+    .run(session.id);
+  checkPages();
+  store.database.exec('ROLLBACK');
+  checkPages();
+});
+
+test('sparse reconnects count actual events and an oversized run stays whole across a fork', (t) => {
+  const { store, session } = fixture(t);
+  const old = store.append(session.id, randomUUID(), { type: 'native.notice', text: 'old' });
+  const start = store.append(session.id, randomUUID(), { type: 'native.notice', text: 'output' });
+  const insert = store.database.prepare('INSERT INTO events VALUES (?, ?, ?, ?)');
+  store.database.exec('BEGIN');
+  for (let sequence = 4; sequence <= 5000; sequence += 2)
+    insert.run(session.id, sequence, start.runId, JSON.stringify({ ...start, sequence }));
+  store.database.exec('COMMIT');
+  const all = store.snapshot(session.id).events;
+  const append = store.history(session.id, randomUUID(), 3000);
+  assert.equal(append.mode, 'append');
+  assert.deepEqual(append.events, all.slice(-1000));
+  const replace = store.history(session.id, randomUUID(), 2998);
+  assert.equal(replace.mode, 'replace');
+  assert.deepEqual(replace.events, all.slice(1));
+  assert.equal(replace.hasEarlier, true);
+  assert.deepEqual(store.history(session.id, randomUUID(), 0, replace.firstSequence).events, [old]);
+
+  const fork = store.fork(randomUUID(), session.id, randomUUID(), 'copy', false, {
+    device: { id: randomUUID(), name: 'laptop' },
+  });
+  const page = store.history(fork.id, randomUUID(), 0, all.length + 1, 1);
+  assert.equal(page.mode, 'prepend');
+  assert.equal(page.firstSequence, 2);
+  assert.equal(page.lastSequence, all.length);
+  assert.equal(page.hasEarlier, false);
+  assert.deepEqual(page.events, store.snapshot(fork.id, 1).events);
+});
+
 test('merging an old library keeps tool identities, stream distinctions and message boundaries, and leaves a copy with a note', (t) => {
   const f = fixture(t);
   const { session } = f;
@@ -352,4 +430,25 @@ test('reading the native state of a session leaves its time of last use alone', 
   assert.notEqual(reopened.get(session.id).session.updatedAt, used);
   reopened.close();
   assert.equal(restored, used);
+});
+
+test('a queue kept over a restart comes back paused; what waits is read with the session, never stored in it', (t) => {
+  const { made, session } = fixture(t);
+  const item = (text: string) => ({ id: randomUUID(), text, scenario: 'chat' as const });
+  made.store.saveQueue(session.id, { paused: false, items: [item('一'), item('二')] });
+  assert.deepEqual(made.store.get(session.id).session.queued, { count: 2, paused: false });
+  // A change made to the session keeps the count out of what is saved.
+  made.store.rename(session.id, '改名');
+  const saved = made.store.database
+    .prepare('SELECT metadata FROM sessions WHERE id = ?')
+    .get(session.id) as { metadata: string };
+  assert.equal('queued' in JSON.parse(saved.metadata), false);
+  made.store.close();
+  made.store = new SessionStore(made.directory);
+  assert.deepEqual(made.store.list().find((each) => each.id === session.id)?.queued, {
+    count: 2,
+    paused: true,
+  });
+  made.store.saveQueue(session.id, { paused: false, items: [] });
+  assert.equal(made.store.get(session.id).session.queued, undefined);
 });
