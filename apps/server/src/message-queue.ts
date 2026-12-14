@@ -91,8 +91,24 @@ export class MessageQueues {
     switch (command.type) {
       case 'queue.add': {
         const { itemId: id, scenario, text, compact } = command;
-        if (queue.items.some((item) => item.id === id) || this.store.userMessage(sessionId, id))
+        // The client clears a draft on success. A retry must identify the same input,
+        // including after it has moved from the queue to the event log.
+        const pending = queue.items.find((item) => item.id === id);
+        if (pending) {
+          if (pending.text !== text || (!compact && (pending.scenario ?? 'chat') !== scenario))
+            throw new DomainError('request_conflict', phrase('service:request.conflict'));
           return;
+        }
+        const sent = this.store.userMessage(sessionId, id)?.payload;
+        if (sent?.type === 'message.user') {
+          if (
+            sent.continued ||
+            sent.text !== (compact ? '/compact' : text) ||
+            sent.scenario !== (compact ? 'chat' : scenario)
+          )
+            throw new DomainError('request_conflict', phrase('service:request.conflict'));
+          return;
+        }
         const item = { id, scenario, text, compact };
         if (available === 'idle' && !queue.paused && !queue.items.length) {
           // Even if delivery fails, the paused queue now owns the draft and acknowledges the add.

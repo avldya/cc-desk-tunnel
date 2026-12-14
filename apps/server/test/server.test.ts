@@ -2055,6 +2055,13 @@ test('queued messages and compaction each start a separate turn in order', async
   for (const [i, entry] of entries.entries())
     await send({ type: 'queue.add', itemId: ids[i], ...entry });
   await send({ type: 'queue.add', itemId: ids[0], ...entries[0] });
+  const edited = await client.request({
+    type: 'queue.add',
+    sessionId,
+    itemId: ids[0],
+    text: 'not the same draft',
+  });
+  assert.ok(edited.type === 'response' && !edited.ok && edited.code === 'request_conflict');
   const observer = await connect();
   await observer.request({ type: 'session.subscribe', sessionId });
   const snapshot = observer.messages.findIndex((message) => message.type === 'session.snapshot');
@@ -2177,6 +2184,8 @@ test('withdrawing a message that already went out reports it gone', async (t) =>
     const response = await client.request(command);
     assert.ok(response.type === 'response' && response.ok);
   }
+  const changed = await client.request({ ...command, text: 'different input' });
+  assert.ok(changed.type === 'response' && !changed.ok && changed.code === 'request_conflict');
   const reply = await client.request({ type: 'queue.remove', sessionId, itemId });
   assert.ok(reply.type === 'response' && !reply.ok && reply.code === 'queue_item_gone');
   assert.equal(
