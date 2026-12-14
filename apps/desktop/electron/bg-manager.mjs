@@ -145,6 +145,21 @@ function defaultKillGroup(pgid, signal) {
   }
 }
 
+// A desktop and ccdt online can both own services on the same computer and URL.
+// A reused PID or an inaccessible process merely delays cleanup to a later launch.
+function ownerDirectory(parent, pid) {
+  return join(parent, `owner-${pid}-${randomUUID()}`);
+}
+
+function definitelyGone(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === 'ESRCH';
+  }
+}
+
 // Sweeps orphan process groups left behind after an abrupt POSIX client crash, verifying PID + start time
 // so an unrelated process that received the recycled PID is never touched.
 export async function sweepPosixOrphans(
@@ -154,8 +169,8 @@ export async function sweepPosixOrphans(
   let entries;
   try {
     entries = JSON.parse(await readFile(runningPath, 'utf8'));
-  } catch {
-    await rm(runningPath, { force: true }).catch(() => {});
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
     return [];
   }
   const reclaimed = [];
@@ -167,21 +182,25 @@ export async function sweepPosixOrphans(
       if (
         !Number.isInteger(pid) ||
         pid <= 1 ||
-        !Number.isInteger(pgid) ||
-        pgid <= 1 ||
+        pgid !== pid ||
         typeof expected !== 'string' ||
         !expected
       )
         continue;
       const actual = await readProcessStart(pid);
-      if (!actual || actual !== expected) continue;
+      if (!actual && !definitelyGone(pid)) throw new Error('Cannot verify background process');
+      if (actual !== expected) continue;
       reclaimed.push(item.name ?? String(pid));
-      if (!killGroup(pgid, 'SIGTERM')) continue;
+      if (!killGroup(pgid, 'SIGTERM')) {
+        if (killGroup(pgid, 0)) throw new Error('Cannot stop background process');
+        continue;
+      }
       const deadline = Date.now() + graceMs;
       while (Date.now() < deadline && killGroup(pgid, 0)) {
         await delay(50);
       }
-      if (killGroup(pgid, 0)) killGroup(pgid, 'SIGKILL');
+      if (killGroup(pgid, 0) && !killGroup(pgid, 'SIGKILL') && killGroup(pgid, 0))
+        throw new Error('Cannot stop background process');
     }
   }
   await rm(runningPath, { force: true }).catch(() => {});
@@ -547,7 +566,7 @@ export class BgServiceManager {
       .update(normalizeServiceKey(serviceUrl))
       .digest('hex')
       .slice(0, 16);
-    this.#dir = join(this.#baseDir, 'bg', hash);
+    this.#dir = ownerDirectory(join(this.#baseDir, 'bg', hash), ownerPid);
     this.#logsDir = join(this.#dir, 'logs');
     this.#runningFile = join(this.#dir, 'running.json');
     this.#platform = platform;
@@ -583,19 +602,31 @@ export class BgServiceManager {
     if (this.#initPromise) return this.#initPromise;
     this.#initPromise = (async () => {
       await mkdir(this.#logsDir, { recursive: true, mode: 0o700 });
-      if (this.#platform !== 'win32') {
-        await chmod(this.#dir, 0o700).catch(() => {});
-        await chmod(this.#logsDir, 0o700).catch(() => {});
-        await sweepPosixOrphans(this.#runningFile, {
-          readProcessStart: this.#readProcessStart,
-          killGroup: this.#killGroup,
-        });
+      const parent = dirname(this.#dir);
+      if (this.#platform !== 'win32') await chmod(parent, 0o700).catch(() => {});
+      // Older clients share running.json and logs/ without owner information. They may still
+      // be running, so only reclaim the per-owner directories created by this version.
+      for (const item of await readdir(parent, { withFileTypes: true })) {
+        const match =
+          /^owner-([1-9]\d*)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(
+            item.name,
+          );
+        if (!item.isDirectory() || !match || !definitelyGone(Number(match[1]))) continue;
+        // Exactly one concurrent opener can claim this directory. If that opener crashes
+        // mid-sweep, its own PID on the claim lets the next opener recover it in turn.
+        const claim = ownerDirectory(parent, this._ownerPid);
+        try {
+          await rename(join(parent, item.name), claim);
+          if (this.#platform !== 'win32')
+            await sweepPosixOrphans(join(claim, 'running.json'), {
+              readProcessStart: this.#readProcessStart,
+              killGroup: this.#killGroup,
+            });
+          await rm(claim, { force: true, recursive: true });
+        } catch {
+          // Another client claimed it, or cleanup must be retried after this owner exits.
+        }
       }
-      // Clear log files left over from previous client runs now that any orphans have been reclaimed.
-      const existingLogs = await readdir(this.#logsDir).catch(() => []);
-      await Promise.all(
-        existingLogs.map((file) => rm(join(this.#logsDir, file), { force: true }).catch(() => {})),
-      );
     })();
     return this.#initPromise;
   }

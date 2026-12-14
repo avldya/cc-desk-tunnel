@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stayOnline } from '../../cli/src/online.mjs';
@@ -325,6 +326,79 @@ test('BgServiceManager runs real processes, merges and rotates raw logs, kills o
   }
 });
 
+for (const platform of ['linux', 'win32']) {
+  test(`background services survive a second client and only one opener reclaims a dead owner (${platform})`, async (t) => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'cc-bg-owners-'));
+    t.after(() => rm(baseDir, { recursive: true, force: true }));
+    // Stand in for a resident client's lifetime. It exits on EOF, with no signals sent to it.
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      windowsHide: true,
+    });
+    const exited = once(child, 'exit');
+    t.after(() => child.stdin.end());
+    const signals = [];
+    const config = {
+      baseDir,
+      serviceUrl: 'wss://fixture.test/ws',
+      platform,
+      readProcessStart: async () => 'child-start',
+      killGroup: (pid, signal) => {
+        if (signal) signals.push([pid, signal]);
+        return signal === 'SIGTERM';
+      },
+    };
+    const first = new BgServiceManager({ ...config, ownerPid: child.pid });
+    const second = new BgServiceManager(config);
+    await first.init();
+    const log = join(first.logsDirectory, 'job.log');
+    const record = JSON.stringify([{ name: 'job', pid: 123456, startToken: 'child-start' }]);
+    if (platform !== 'win32') await writeFile(join(first.directory, 'running.json'), record);
+    await writeFile(log, 'first');
+    await second.init();
+    assert.deepEqual(signals, []);
+    assert.equal(await readFile(log, 'utf8'), 'first');
+    assert.notEqual(first.directory, second.directory);
+    const otherLog = join(second.logsDirectory, 'job.log');
+    await writeFile(otherLog, 'second');
+
+    child.stdin.end();
+    assert.equal((await exited)[0], 0);
+    const root = dirname(first.directory);
+    await mkdir(join(root, 'logs'));
+    await writeFile(join(root, 'logs', 'job.log'), 'legacy');
+    await writeFile(join(root, 'running.json'), record);
+    await Promise.all([new BgServiceManager(config).init(), new BgServiceManager(config).init()]);
+    assert.deepEqual(signals, platform === 'win32' ? [] : [[123456, 'SIGTERM']]);
+    await assert.rejects(access(first.directory), { code: 'ENOENT' });
+    assert.equal(await readFile(otherLog, 'utf8'), 'second');
+    assert.equal(await readFile(join(root, 'logs', 'job.log'), 'utf8'), 'legacy');
+    assert.equal(await readFile(join(root, 'running.json'), 'utf8'), record);
+  });
+}
+
+test('an interrupted POSIX sweep keeps the journal so a later sweep can retry', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'cc-bg-retry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'running.json');
+  const journal = JSON.stringify([{ name: 'job', pid: 123456, startToken: 'child-start' }]);
+  await writeFile(path, journal);
+  const readProcessStart = async () => 'child-start';
+  await assert.rejects(
+    sweepPosixOrphans(path, { readProcessStart, killGroup: (_, signal) => signal === 0 }),
+    /Cannot stop background process/,
+  );
+  assert.equal(await readFile(path, 'utf8'), journal);
+  assert.deepEqual(
+    await sweepPosixOrphans(path, {
+      readProcessStart,
+      killGroup: (_, signal) => signal === 'SIGTERM',
+    }),
+    ['job'],
+  );
+  await assert.rejects(access(path), { code: 'ENOENT' });
+});
+
 test('POSIX orphan sweep terminates matching startToken process groups and never kills recycled PIDs', async (t) => {
   const dir = realpathSync.native(await mkdtemp(join(tmpdir(), 'cc-bg-orphan-')));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }), {
@@ -337,7 +411,7 @@ test('POSIX orphan sweep terminates matching startToken process groups and never
     JSON.stringify([
       { name: 'owned-orphan', pid: 22222, pgid: 22222, startToken: 'boot:1001' },
       { name: 'recycled-pid', pid: 33333, pgid: 33333, startToken: 'boot:1002' },
-      { name: 'dead-pid', pid: 44444, pgid: 44444, startToken: 'boot:1003' },
+      { name: 'dead-pid', pid: 2_147_483_647, pgid: 2_147_483_647, startToken: 'boot:1003' },
     ]),
   );
 
@@ -363,7 +437,7 @@ test('POSIX orphan sweep terminates matching startToken process groups and never
 
   assert.deepEqual(reclaimed, ['owned-orphan']);
   assert.equal(
-    signals.some(([pgid]) => pgid === 33333 || pgid === 44444),
+    signals.some(([pgid]) => pgid === 33333 || pgid === 2_147_483_647),
     false,
     'Recycled or dead PIDs must never receive signals',
   );
