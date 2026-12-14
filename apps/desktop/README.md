@@ -108,7 +108,7 @@ Electron 选择“远程代理”，输入可信 WSS 地址、代理 token；自
 | `electron/files.mjs` | 文件面板的主进程部分：本机文件与 SFTP 同一套操作（列目录、读、建、改名、删除），ssh2 客户端经 `files.attach` 连接取得服务端与其他设备的 SFTP；传输（并行分块、同名时替换 / 跳过 / 续传、取消保留已写部分、两台远端之间经临时文件）；项目的 git 改动 |
 | `electron/system-proxy.mjs` | 读出系统代理中的 HTTP 代理，并经它建立到服务端的 TCP 连接 |
 | `electron/prepare-ssh.ps1`、`component-host.ps1`、`job-object.ps1` | 生成临时 SSH 配置；用共用的 Job Object 定义托管 sshd |
-| `electron/bg-manager.mjs`、`bg-host.ps1` | 电脑端持有的后台服务：日志与轮转、Windows 独立 Job 宿主、POSIX 进程组与崩溃孤儿身份校验 |
+| `electron/bg-manager.mjs`、`bg-host.ps1` | 电脑端持有的后台服务。桌面和在线 CLI 按持有进程分别保存日志和恢复记录。Windows 用独立 Job 宿主，POSIX 回收前核对进程组与启动时间。没有持有者信息的旧版共享目录保留，避免误清仍在运行的旧客户端 |
 
 `test/` 是 Playwright 界面测试，`test-main/` 是主进程模块与 `client.ts` 的 Node 测试。新增界面状态先看能否放进所属区域的组件，跨区域才上提到 `App.tsx`。
 
