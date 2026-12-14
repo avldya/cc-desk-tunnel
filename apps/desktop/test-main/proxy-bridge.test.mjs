@@ -173,7 +173,7 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   }
 
   // Mock WSS service that speaks auth -> ready -> tunnel.offer -> carrier + tunnel.ready.
-  async function startMockService() {
+  async function startMockService({ directoryId, updates = [] } = {}) {
     const https = createHttpsServer(defaultCertificate);
     const wss = new WebSocketServer({ server: https, path: '/ws' });
     https.listen(0, '127.0.0.1');
@@ -206,12 +206,15 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
             connectionId,
             adapter: 'claude-code',
             version: '0.3.24',
+            identity: { name: 'Old', color: 'red' },
+            ...(directoryId && { directoryId, directoryUnchanged: true, historyId: randomUUID() }),
             sessions: [],
             projects: [],
             serverDeviceId: randomUUID(),
           }),
         );
         if (first.tunnel !== false) {
+          for (const update of updates) socket.send(JSON.stringify(update));
           if (socket.protocol)
             socket.send(
               JSON.stringify({
@@ -276,7 +279,13 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
     env: { TEST_SECRET: 'never-sent-over-wire' },
   });
 
-  const service = await startMockService();
+  const identity = { name: 'New', color: 'green' };
+  const service = await startMockService({
+    updates: [
+      { type: 'identity.state', identity },
+      { type: 'quota', rateLimits: null },
+    ],
+  });
   const bridge = await openProxyBridge(
     { url: service.url, fingerprint },
     {
@@ -293,7 +302,8 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   const replies = [];
   local.on('message', (raw) => replies.push(JSON.parse(raw.toString())));
   await once(local, 'open');
-  local.send(JSON.stringify({ type: 'auth', protocolVersion: 32, token: 't'.repeat(32) }));
+  const auth = { type: 'auth', protocolVersion: PROTOCOL_VERSION, token: 't'.repeat(32) };
+  local.send(JSON.stringify(auth));
 
   // Wait for mcp.offer reporting `demo` ready (and verify no secret/config fields leaked on wire).
   const readyOffer = await waitUntil(
@@ -308,7 +318,10 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   );
   assert.equal(readyOffer.servers[0].transport, 'stdio');
   assert.deepEqual(service.protocols, [directory]);
-  assert.equal(replies.find((m) => m.type === 'ready').projects[0]?.path, 'D:\\work');
+  const ready = await waitUntil(() => replies.find((m) => m.type === 'ready'), 'full ready');
+  assert.equal(ready.projects[0]?.path, 'D:\\work');
+  assert.deepEqual(ready.identity, identity);
+  assert.deepEqual(ready.quota, { rateLimits: null });
   assert.ok(readyOffer.servers[0].tools > 0);
   const serialized = JSON.stringify(readyOffer);
   assert.equal(serialized.includes('never-sent-over-wire'), false);
@@ -317,12 +330,6 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
 
   // Reach built-in TUNNEL_TARGETS.mcp over the carrier even though user forwarding is empty.
   const carrier = await waitUntil(() => service.getCarrier(), 'carrier session');
-  const h2Req = carrier.request(
-    { ':method': 'CONNECT', ':authority': TUNNEL_TARGETS.mcp },
-    { endStream: false },
-  );
-  const [connectHeaders] = await once(h2Req, 'response');
-  assert.equal(connectHeaders[':status'], 200);
   const discoverBody = JSON.stringify({
     jsonrpc: '2.0',
     id: 1,
@@ -335,28 +342,33 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
       },
     },
   });
-  h2Req.write(
-    `POST /mcp/demo HTTP/1.1\r\nHost: mcp.local\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMCP-Method: server/discover\r\nContent-Length: ${Buffer.byteLength(discoverBody)}\r\nConnection: close\r\n\r\n${discoverBody}`,
-  );
-  let httpReply = '';
-  h2Req.on('data', (chunk) => (httpReply += chunk.toString('utf8')));
-  await once(h2Req, 'end');
-  h2Req.end();
+  async function discoverDemo() {
+    const h2Req = carrier.request(
+      { ':method': 'CONNECT', ':authority': TUNNEL_TARGETS.mcp },
+      { endStream: false },
+    );
+    const [connectHeaders] = await once(h2Req, 'response');
+    assert.equal(connectHeaders[':status'], 200);
+    h2Req.write(
+      `POST /mcp/demo HTTP/1.1\r\nHost: mcp.local\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMCP-Method: server/discover\r\nContent-Length: ${Buffer.byteLength(discoverBody)}\r\nConnection: close\r\n\r\n${discoverBody}`,
+    );
+    let reply = '';
+    h2Req.on('data', (chunk) => (reply += chunk.toString('utf8')));
+    await once(h2Req, 'end');
+    h2Req.end();
+    return reply;
+  }
+  const httpReply = await discoverDemo();
   assert.match(httpReply, /^HTTP\/1\.1 200 OK/);
   assert.match(httpReply, /"2026-07-28"/);
 
-  // Disabling the server on disk triggers a debounced empty mcp.offer and refuses CONNECT with 404.
+  // Disabling the server clears the device offer. CONNECT stays available and the disabled route returns 404.
   setMcpServerEnabled(base, 'demo', false);
   await waitUntil(
     () => service.received.findLast((m) => m.type === 'mcp.offer')?.servers?.length === 0,
     'empty mcp.offer after disable',
   );
-  const refused = carrier.request(
-    { ':method': 'CONNECT', ':authority': TUNNEL_TARGETS.mcp },
-    { endStream: false },
-  );
-  const [refusedHeaders] = await once(refused, 'response');
-  assert.equal(refusedHeaders[':status'], 404);
+  assert.match(await discoverDemo(), /^HTTP\/1\.1 404 Not Found/);
 
   local.close();
   await bridge.close();
@@ -381,7 +393,7 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   t.after(() => lazyBridge.close());
   const lazyLocal = new WebSocket(lazyBridge.url);
   await once(lazyLocal, 'open');
-  lazyLocal.send(JSON.stringify({ type: 'auth', protocolVersion: 32, token: 't'.repeat(32) }));
+  lazyLocal.send(JSON.stringify(auth));
   const idleOffer = await waitUntil(
     () => lazyService.received.find((m) => m.type === 'mcp.offer'),
     'idle mcp.offer',
@@ -404,9 +416,7 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   const viewerLocal = new WebSocket(viewerBridge.url);
   await once(viewerLocal, 'open');
   const readySeen = once(viewerLocal, 'message');
-  viewerLocal.send(
-    JSON.stringify({ type: 'auth', protocolVersion: 32, token: 't'.repeat(32), tunnel: false }),
-  );
+  viewerLocal.send(JSON.stringify({ ...auth, tunnel: false }));
   await readySeen;
   await delay(100);
   assert.equal(existsSync(lazyPid), false);
@@ -491,7 +501,7 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   t.after(() => bridge1.close());
   const local1 = new WebSocket(bridge1.url);
   await once(local1, 'open');
-  local1.send(JSON.stringify({ type: 'auth', protocolVersion: 32, token: 't'.repeat(32) }));
+  local1.send(JSON.stringify(auth));
   await waitUntil(
     () =>
       svc1.received.find(
@@ -524,15 +534,31 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   await bridge1.close();
 
   // Reconnect with a brand new bridge borrowing the program-owned hub.
-  const svc2 = await startMockService();
+  // A directory hit still applies service updates and reports resident background services.
+  const directoryId = randomUUID();
+  const svc2 = await startMockService({
+    directoryId,
+    updates: [
+      { type: 'identity.state', identity: null },
+      { type: 'quota', rateLimits: null },
+      { type: 'account.state', loggedIn: false, login: null },
+    ],
+  });
   const bridge2 = await openProxyBridge(
     { url: svc2.url, fingerprint },
-    { startSsh: fakeSsh, mcp: { getHub: getProgramHub }, mcpOfferDebounceMs: 20 },
+    {
+      startSsh: fakeSsh,
+      mcp: { getHub: getProgramHub },
+      mcpOfferDebounceMs: 20,
+      bg: { manager: { subscribe: () => () => {}, getOffer: () => [] } },
+    },
   );
   t.after(() => bridge2.close());
-  const local2 = new WebSocket(bridge2.url);
+  const local2 = new WebSocket(bridge2.url, 'ccdt-directory.' + directoryId);
+  const replies2 = [];
+  local2.on('message', (raw) => replies2.push(JSON.parse(raw.toString())));
   await once(local2, 'open');
-  local2.send(JSON.stringify({ type: 'auth', protocolVersion: 32, token: 't'.repeat(32) }));
+  local2.send(JSON.stringify(auth));
   const offer2 = await waitUntil(
     () =>
       svc2.received.find(
@@ -544,6 +570,14 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
     'bridge2 ready mcp.offer',
   );
   assert.equal(offer2.servers[0].state, 'ready');
+  const ready2 = await waitUntil(() => replies2.find((m) => m.type === 'ready'), 'cached ready');
+  assert.equal(ready2.directoryUnchanged, true);
+  assert.deepEqual(ready2.projects, []);
+  assert.equal(replies2.find((m) => m.type === 'projects').projects[0]?.path, 'D:\\work');
+  assert.equal(ready2.identity, undefined);
+  assert.equal(ready2.quota, undefined);
+  const bg = await waitUntil(() => svc2.received.find((m) => m.type === 'bg.offer'), 'bg.offer');
+  assert.deepEqual(bg.services, []);
   const carrier2 = await waitUntil(() => svc2.getCarrier(), 'carrier2');
   await postMcp(carrier2, 'stateful', {
     jsonrpc: '2.0',
@@ -565,4 +599,116 @@ test('proxy-bridge routes TUNNEL_TARGETS.mcp independently of user forwards and 
   await bridge2.close();
   await programLease.release();
   programLease = null;
+});
+
+test('the bridge reports the Git remotes of its computer’s projects, credentials left out', async (t) => {
+  const { X509Certificate, randomUUID } = await import('node:crypto');
+  const { once } = await import('node:events');
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { createServer: createHttpsServer } = await import('node:https');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { WebSocketServer } = await import('ws');
+  const { directoryProtocol, PROTOCOL_VERSION } = await import('@cc-desk-tunnel/protocol');
+  const { defaultCertificate } = await import('../../server/test/fixtures/web-certificates.ts');
+  const root = mkdtempSync(join(tmpdir(), 'bridge-remotes-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, 'app');
+  mkdirSync(join(project, '.git'), { recursive: true });
+  writeFileSync(
+    join(project, '.git', 'config'),
+    '[remote "origin"]\n\turl = https://me:token@github.com/me/app.git\n',
+  );
+  const deviceId = randomUUID();
+  const serverDeviceId = randomUUID();
+  const historyId = randomUUID();
+  const directoryId = randomUUID();
+  const remoteProjects = {};
+  const https = createHttpsServer(defaultCertificate);
+  const wss = new WebSocketServer({ server: https, path: '/ws' });
+  https.listen(0, '127.0.0.1');
+  await once(https, 'listening');
+  const received = [];
+  wss.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const message = JSON.parse(raw.toString());
+      received.push(message);
+      if (message.type === 'device')
+        socket.send(
+          JSON.stringify({
+            type: 'ready',
+            protocolVersion: PROTOCOL_VERSION,
+            connectionId: randomUUID(),
+            adapter: 'claude-code',
+            version: '0.3.30',
+            sessions: [],
+            historyId,
+            directoryId,
+            serverDeviceId,
+            ...(socket.protocol ? { directoryUnchanged: true } : {}),
+            projects: socket.protocol
+              ? []
+              : [
+                  {
+                    device: { id: deviceId, name: 'pc' },
+                    path: project,
+                    root: randomUUID(),
+                    createdAt: new Date().toISOString(),
+                  },
+                ],
+          }),
+        );
+    });
+  });
+  t.after(async () => {
+    for (const client of wss.clients) client.terminate();
+    await new Promise((resolve) => wss.close(resolve));
+    await new Promise((resolve) => https.close(resolve));
+  });
+  async function connect(protocol, expected) {
+    const bridge = await openProxyBridge(
+      {
+        url: `wss://127.0.0.1:${https.address().port}/ws`,
+        fingerprint: new X509Certificate(defaultCertificate.cert).fingerprint256,
+        tunnel: false,
+      },
+      { remoteProjects },
+    );
+    try {
+      const first = received.length;
+      const local = new WebSocket(bridge.url, protocol);
+      await once(local, 'open');
+      // The page may not send it: only the bridge does.
+      const ready = once(local, 'message');
+      local.send(
+        JSON.stringify({ type: 'auth', protocolVersion: PROTOCOL_VERSION, token: 't'.repeat(32) }),
+      );
+      local.send(JSON.stringify({ type: 'device', id: deviceId }));
+      const [raw] = await ready;
+      const message = JSON.parse(raw.toString());
+      assert.equal(message.type, 'ready');
+      if (protocol) {
+        assert.equal(message.directoryUnchanged, true);
+        assert.deepEqual(message.projects, []);
+      }
+      const reported = () => received.slice(first).find((m) => m.type === 'project.remotes');
+      const deadline = Date.now() + 10_000;
+      while (!reported() && Date.now() < deadline) await delay(25);
+      assert.deepEqual(reported(), {
+        type: 'project.remotes',
+        remotes: [{ path: project, remote: expected }],
+      });
+      assert.ok(!JSON.stringify(received).includes('token@'));
+    } finally {
+      await bridge.close();
+    }
+  }
+  await connect(undefined, 'github.com/me/app');
+  // The service's directory has not changed, but this computer's origin has.
+  writeFileSync(
+    join(project, '.git', 'config'),
+    '[remote "origin"]\n\turl = https://me:token@github.com/me/moved.git\n',
+  );
+  await connect(directoryProtocol(directoryId), 'github.com/me/moved');
 });

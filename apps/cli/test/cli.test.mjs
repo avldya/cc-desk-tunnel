@@ -26,8 +26,9 @@ import { readKeys } from '../src/keys.mjs';
 import { fit } from '../src/picker.mjs';
 import { packageName } from '../src/runtime.mjs';
 import { protect, reveal, revealLater } from '../src/secret.mjs';
-import { choices, entries, parse, save, shown } from '../src/settings.mjs';
+import { choices, entries, parse, readRemote, save, shown } from '../src/settings.mjs';
 import { download, install } from '../src/upgrade.mjs';
+import { ccdtProcess } from './fixtures/ccdt.mjs';
 
 test('settings live where each system keeps them, beside the desktop client’s', () => {
   assert.deepEqual(directories({ APPDATA: 'C:\\A' }, 'win32', 'C:\\H'), {
@@ -125,6 +126,35 @@ function fakes() {
   output.on('data', (chunk) => (shown += chunk));
   return { service, sent, requests, input, output, shown: () => shown };
 }
+
+test('a named service’s terminal is titled with its name, and the CLI’s titles keep it in front', async () => {
+  const f = fakes();
+  f.output.isTTY = true;
+  const ended = relay(f.service, 's', {}, f.input, f.output, { name: 'M2-开发' });
+  await new Promise((resolve) => setImmediate(resolve));
+  f.service.emit('message', { type: 'terminal.opened', sessionId: 's', terminalId: 't' });
+  f.service.emit('message', {
+    type: 'terminal.data',
+    sessionId: 's',
+    terminalId: 't',
+    data: '\x1b]0;✳ 修复\x07画面',
+    bytes: 18,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  f.service.emit('message', {
+    type: 'terminal.closed',
+    sessionId: 's',
+    terminalId: 't',
+    exitCode: 0,
+  });
+  await ended;
+  assert.equal(f.shown(), `\x1b]0;M2-开发\x07\x1b]0;M2-开发 · ✳ 修复\x07画面${RESTORE}`);
+  // The service is told what was written, whatever the title made of it.
+  assert.deepEqual(
+    f.sent.filter((message) => message.type === 'terminal.ack'),
+    [{ type: 'terminal.ack', sessionId: 's', terminalId: 't', bytes: 18 }],
+  );
+});
 
 test('the terminal is shown as it is: output acknowledged once written, keys and size passed on', async () => {
   const f = fakes();
@@ -358,25 +388,23 @@ test('the service connected to last is the one used when none is named, whatever
   assert.equal(chosen.find('tokyo-2')[0].usedAt, undefined, 'chosen, not yet connected to');
 });
 
-test('naming a service none or several answer, or choosing one away from a terminal, stops before connecting', (t) => {
+test('naming a service none or several answer, or choosing one away from a terminal, stops before connecting', async (t) => {
   const paths = signedIn(t);
+  const run = ccdtProcess(t);
   const ccdt = (...args) =>
-    spawnSync(process.execPath, ['apps/cli/bin/ccdt.mjs', ...args], {
-      encoding: 'utf8',
-      input: '',
+    run(args, {
       env: {
-        ...process.env,
         CCDT_CONFIG_DIR: paths.cli,
         APPDATA: join(paths.desktop, '..'),
         CC_DESK_TUNNEL_SERVICE: '',
       },
     });
-  const none = ccdt('sessions', '--server', 'osaka');
+  const none = await ccdt('sessions', '--server', 'osaka');
   assert.equal(none.status, 1);
   assert.match(none.stderr, /没有登录过 osaka/);
-  assert.match(ccdt('sessions', '--server', 'tokyo').stderr, /有几个服务端都符合 tokyo/);
-  assert.match(ccdt('-s').stderr, /选服务端需要在终端里运行/);
-  const listed = ccdt('server');
+  assert.match((await ccdt('sessions', '--server', 'tokyo')).stderr, /有几个服务端都符合 tokyo/);
+  assert.match((await ccdt('-s')).stderr, /选服务端需要在终端里运行/);
+  const listed = await ccdt('server');
   assert.equal(listed.status, 0);
   assert.match(listed.stderr, /tokyo\.example\.net .*（当前）/);
 });
@@ -397,24 +425,24 @@ test('upgrading with no service saved says to log in, rather than failing inside
   }
 });
 
-test('a token handed over by the desktop client is saved without connecting to check it', () => {
+test('a token handed over by the desktop client is saved without connecting to check it', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'ccdt-handover-'));
   try {
+    const run = ccdtProcess(t);
     const ccdt = (args, input = '') =>
-      spawnSync(process.execPath, ['apps/cli/bin/ccdt.mjs', ...args], {
-        encoding: 'utf8',
+      run(args, {
         input,
-        env: { ...process.env, CCDT_CONFIG_DIR: join(root, 'cli'), APPDATA: join(root, 'appdata') },
+        env: { CCDT_CONFIG_DIR: join(root, 'cli'), APPDATA: join(root, 'appdata') },
       });
     // An address that resolves nowhere: connecting to it could only fail.
-    const login = ccdt(
+    const login = await ccdt(
       ['login', 'wss://nowhere.invalid/ws', '--token-stdin', '--no-verify', '--no-save'],
       's'.repeat(32),
     );
     assert.equal(login.status, 0, login.stderr);
     assert.match(login.stderr, /已登录 wss:\/\/nowhere\.invalid\/ws/);
     assert.doesNotMatch(login.stderr, /正在验证/);
-    assert.match(ccdt(['server']).stderr, /nowhere\.invalid/);
+    assert.match((await ccdt(['server'])).stderr, /nowhere\.invalid/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -646,6 +674,25 @@ test('ccdt’s settings: its own waits, the service’s and Claude Code’s with
   await save(named('ccdt.language'), null, { config, service });
   assert.equal(JSON.parse(readFileSync(config.path, 'utf8')).language, undefined);
   assert.equal(entries()[0].title, 'ccdt 的语言');
+  // The compose box is on until switched off, and only off is kept.
+  await save(named('ccdt.compose'), parse(named('ccdt.compose'), 'off'), { config, service });
+  assert.equal(new Config(config.paths).compose, false);
+  // Another key for it is kept by its name, Ctrl+] as nothing; and so is starting with the box open.
+  await save(named('ccdt.compose'), parse(named('ccdt.compose'), 'F2'), { config, service });
+  assert.equal(new Config(config.paths).compose, 'f2');
+  assert.equal(
+    shown(entries({ compose: 'f2' }).find((entry) => entry.name === 'ccdt.compose')),
+    'F2',
+  );
+  await save(named('ccdt.compose'), parse(named('ccdt.compose'), 'ctrl+]'), { config, service });
+  assert.equal(JSON.parse(readFileSync(config.path, 'utf8')).compose, undefined);
+  await save(named('ccdt.composeOpen'), parse(named('ccdt.composeOpen'), 'on'), {
+    config,
+    service,
+  });
+  assert.equal(new Config(config.paths).composeOpen, true);
+  await save(named('ccdt.composeOpen'), false, { config, service });
+  assert.equal(JSON.parse(readFileSync(config.path, 'utf8')).composeOpen, undefined);
   await save(named('compaction.afterMinutes'), 45, { config, service });
   await save(named('web.enabled'), false, { config, service });
   await save(named('cli.autoCompactEnabled'), null, { config, service });
@@ -659,7 +706,14 @@ test('ccdt’s settings: its own waits, the service’s and Claude Code’s with
     entries({})
       .filter((entry) => entry.kind !== 'pending')
       .map((entry) => entry.name),
-    ['ccdt.language', 'connection.connect', 'connection.ssh', 'connection.ready'],
+    [
+      'ccdt.language',
+      'ccdt.compose',
+      'ccdt.composeOpen',
+      'connection.connect',
+      'connection.ssh',
+      'connection.ready',
+    ],
   );
 });
 
@@ -723,7 +777,7 @@ function standIn(ready = true, tunnel = true) {
   return service;
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
-async function online(connect) {
+async function online(connect, closeServices) {
   const { stayOnline } = await import('../src/online.mjs');
   const said = [];
   const marked = [];
@@ -731,6 +785,7 @@ async function online(connect) {
   let stop;
   const done = stayOnline({
     connect,
+    closeServices,
     say: (line) => said.push(line),
     mark: (on) => marked.push(on),
     watch: (service) => (watched.push(service), () => watched.push('unwatched')),
@@ -765,6 +820,32 @@ test('ccdt online stays online without a terminal, signing in again after a loss
   assert.equal(run.said.length, 3);
   // Said online while it was, for the windows of ccdt to use its channel.
   assert.deepEqual(run.marked, [true, false, true, false]);
+});
+
+test('ccdt online keeps background services through reconnect and closes them once on exit', async () => {
+  const first = standIn();
+  const next = standIn();
+  const reconnected = Promise.withResolvers();
+  let closed = 0;
+  const run = await online(
+    async (again) => {
+      if (!again) return first;
+      reconnected.resolve();
+      return next;
+    },
+    async () => {
+      closed++;
+      return 2;
+    },
+  );
+  first.drop();
+  await reconnected.promise;
+  assert.equal(closed, 0);
+  run.stop();
+  assert.equal(await run.done, 0);
+  assert.equal(next.ended, true);
+  assert.equal(closed, 1);
+  assert.equal(run.said.at(-1), 'T 已结束 2 个后台服务。');
 });
 
 test('ccdt online ends on a refused token, and where the channel does not get ready', async () => {
@@ -1054,26 +1135,18 @@ test('ccdt bin follows CC_DESK_TUNNEL_SERVICE without overwriting current, respe
     }),
   );
 
+  const run = ccdtProcess(t);
   const runCcdt = (args, extraEnv = {}) =>
-    new Promise((resolve) => {
-      const child = spawn(process.execPath, ['apps/cli/bin/ccdt.mjs', ...args], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          APPDATA: root,
-          XDG_CONFIG_HOME: root,
-          HOME: root,
-          USERPROFILE: root,
-          CCDT_CONFIG_DIR: paths.cli,
-          CC_DESK_TUNNEL_SERVICE: '',
-          ...extraEnv,
-        },
-      });
-      let stdout = '';
-      let stderr = '';
-      child.stdout.on('data', (chunk) => (stdout += chunk));
-      child.stderr.on('data', (chunk) => (stderr += chunk));
-      child.on('exit', (status) => resolve({ status, stdout, stderr }));
+    run(args, {
+      env: {
+        APPDATA: root,
+        XDG_CONFIG_HOME: root,
+        HOME: root,
+        USERPROFILE: root,
+        CCDT_CONFIG_DIR: paths.cli,
+        CC_DESK_TUNNEL_SERVICE: '',
+        ...extraEnv,
+      },
     });
 
   const savedCurrent = () =>
@@ -1159,4 +1232,114 @@ test('ccdt bin follows CC_DESK_TUNNEL_SERVICE without overwriting current, respe
   assert.equal(normalSwitch.status, 0, normalSwitch.stderr);
   assert.equal(JSON.parse(normalSwitch.stdout)[0].title, 'session-beta');
   assert.equal(savedCurrent(), serverB.url);
+});
+
+test('ccdt installs, chooses and uninstalls the custom Claude Code, waiting for the service as the desktop client does', async () => {
+  const state = (change = {}) => ({
+    type: 'claude.versions',
+    available: true,
+    bundled: '2.1.321',
+    latest: '2.1.337',
+    uses: { chat: 'bundled', terminal: 'bundled' },
+    state: 'idle',
+    ...change,
+  });
+  // A service that answers at once and tells every connection how an installation ends.
+  const service = new EventEmitter();
+  const requests = [];
+  let after = [];
+  service.request = async (command) => {
+    requests.push(command);
+    if (command.type === 'claude.versions.get') {
+      setTimeout(() => service.emit('message', state({ custom: '2.1.330' })), 5);
+      return state({ state: 'checking', latest: undefined, custom: '2.1.330' });
+    }
+    if (command.type === 'claude.versions.install')
+      setTimeout(() => after.forEach((message) => service.emit('message', message)), 5);
+    return state({ state: 'installing', custom: '2.1.330' });
+  };
+  // The newest published version is waited for, briefly.
+  const remote = await readRemote(service);
+  assert.equal(remote.claude.latest, '2.1.337');
+  assert.deepEqual(
+    requests.splice(0).find((command) => command.type.startsWith('claude.')),
+    { type: 'claude.versions.get', check: true },
+  );
+  const list = entries({ claude: remote.claude });
+  const named = (name) => list.find((entry) => entry.name === name);
+  assert.deepEqual(
+    list.filter((entry) => entry.name.startsWith('claude.')).map((entry) => entry.group),
+    ['Claude Code · 版本', 'Claude Code · 版本', 'Claude Code · 版本'],
+  );
+  assert.equal(shown(named('claude.custom')), '2.1.330');
+  assert.match(named('claude.custom').detail, /2\.1\.321.*2\.1\.337/);
+  assert.equal(shown(named('claude.chat')), '自带 2.1.321');
+  assert.deepEqual(choices(named('claude.terminal')), [
+    ['bundled', '自带 2.1.321'],
+    ['custom', '自定义 2.1.330'],
+  ]);
+  // A version, the newest or none; nothing else.
+  const custom = named('claude.custom');
+  assert.equal(parse(custom, '2.1.300'), '2.1.300');
+  assert.equal(parse(custom, 'Latest'), 'latest');
+  assert.equal(parse(custom, 'none'), null);
+  assert.equal(parse(custom, '卸载'), null);
+  assert.throws(() => parse(custom, '2.1'), /latest 或 none/);
+  assert.equal(parse(named('claude.chat'), '自定义 2.1.330'), 'custom');
+  assert.throws(() => parse(named('claude.chat'), 'newest'), /bundled、custom/);
+  // Installing the newest waits for the version it turned out to be.
+  const told = [];
+  after = [
+    state({ state: 'installing', target: '2.1.337', custom: '2.1.330' }),
+    state({ custom: '2.1.337' }),
+  ];
+  assert.equal(
+    await save(custom, 'latest', { service, tell: (text) => told.push(text) }),
+    '2.1.337',
+  );
+  assert.equal(told.length, 1);
+  // Messages of other kinds and other services' are passed over; a failure says why.
+  after = [
+    { type: 'session.updated' },
+    state({
+      state: 'failed',
+      custom: '2.1.337',
+      detail: {
+        key: 'service:claudeVersions.installFailed',
+        params: { version: '9.9.9', reason: 'notarget No matching version' },
+      },
+    }),
+  ];
+  await assert.rejects(save(custom, '9.9.9', { service }), /9\.9\.9[\s\S]*notarget/);
+  assert.equal(service.listenerCount('message'), 0);
+  await save(named('claude.terminal'), 'custom', { service });
+  await save(custom, null, { service });
+  assert.deepEqual(requests, [
+    { type: 'claude.versions.install', version: 'latest' },
+    { type: 'claude.versions.install', version: '9.9.9' },
+    { type: 'claude.versions.use', uses: { terminal: 'custom' } },
+    { type: 'claude.versions.remove' },
+  ]);
+  // Without a custom version only the bundled one is offered; where none can be installed it says so.
+  const none = entries({ claude: state() });
+  assert.equal(shown(none.find((entry) => entry.name === 'claude.custom')), '未安装');
+  assert.deepEqual(
+    choices(none.find((entry) => entry.name === 'claude.chat')).map(([value]) => value),
+    ['bundled'],
+  );
+  const fixed = entries({ claude: state({ available: false }) }).filter((entry) =>
+    entry.name.startsWith('claude.'),
+  );
+  assert.deepEqual(
+    fixed.map((entry) => [entry.name, entry.kind]),
+    [['claude.custom', 'pending']],
+  );
+  assert.throws(() => parse(fixed[0], 'latest'), /只能使用自带版本/);
+  // A service before custom versions lists none of them.
+  assert.equal(
+    entries({ claude: { error: 'unknown command' } }).some((entry) =>
+      entry.name.startsWith('claude.'),
+    ),
+    false,
+  );
 });

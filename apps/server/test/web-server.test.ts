@@ -17,6 +17,7 @@ import { browserActivity, browserCommands } from '../src/web-commands.ts';
 import { terminalArguments } from '../src/native-terminal.ts';
 import { totp } from '../src/web-totp.ts';
 import { saying } from './fixtures/zh.ts';
+import { take } from './fixtures/wait.ts';
 
 const token = 'web-integration-token-' + randomUUID();
 class Client {
@@ -55,14 +56,8 @@ class Client {
   send(value: object) {
     this.socket.send(JSON.stringify(value));
   }
-  async wait(predicate: (value: ServerMessage) => boolean) {
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      const index = this.messages.findIndex(predicate);
-      if (index >= 0) return this.messages.splice(index, 1)[0];
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    throw new Error('Missing server message: ' + JSON.stringify(this.messages));
+  wait(predicate: (value: ServerMessage) => boolean) {
+    return take(this.messages, predicate, 'a server message');
   }
   async request(value: object) {
     const requestId = randomUUID();
@@ -232,9 +227,13 @@ test('browser directory reuse still requires a live login and reflects subsequen
   assert.ok(directoryId);
   first.client.socket.close();
   await once(first.client.socket, 'close');
+  // Identity is independent of the directory. It must still be fresh on a cache hit.
+  const identity = { name: 'work', color: 'green', mark: '🌿' };
+  assert.ok((await desktop.request({ type: 'identity.update', identity })).ok);
   const second = await f.browser(signed.cookie, '', directoryId);
   assert.equal(second.ready.type, 'ready');
   assert.equal(second.ready.directoryUnchanged, true);
+  assert.deepEqual(second.ready.identity, identity);
   assert.equal(second.ready.browser?.sessionId, signed.data.session.id);
   const created = await second.client.request({ type: 'server.session.create', title: 'first' });
   assert.ok(created.ok && created.sessionId);
@@ -380,6 +379,16 @@ test('browser controls an existing device session but cannot claim a device or i
     { type: 'project.move', from: 'C:\\project', to: 'C:\\other' },
     { type: 'account.logout' },
     { type: 'account.token', token: 'test-only-token' },
+    { type: 'account.apiKey', key: 'test-only-key' },
+    { type: 'account.apiKey.remove' },
+    { type: 'account.use', use: 'subscription' },
+    { type: 'identity.update', identity: null },
+    { type: 'session.memory', sessionId: created.sessionId, project: null },
+    { type: 'project.memory.unlink', path: 'C:\\project' },
+    { type: 'claude.versions.get' },
+    { type: 'claude.versions.install', version: 'latest' },
+    { type: 'claude.versions.use', uses: { terminal: 'custom' } },
+    { type: 'claude.versions.remove' },
     { type: 'web.certificate.get' },
     { type: 'service.update.check' },
   ])
@@ -393,6 +402,11 @@ test('browser controls an existing device session but cannot claim a device or i
   const mcpClosed = once(mcpBrowser.socket, 'close');
   mcpBrowser.send({ type: 'mcp.offer', servers: [] });
   assert.equal((await mcpClosed)[0], 4003);
+
+  const { client: remoteBrowser } = await f.browser(signed.cookie);
+  const remoteClosed = once(remoteBrowser.socket, 'close');
+  remoteBrowser.send({ type: 'project.remotes', remotes: [] });
+  assert.equal((await remoteClosed)[0], 4003);
 
   const channel = new Client(f.url, { cookie: signed.cookie });
   f.clients.push(channel);

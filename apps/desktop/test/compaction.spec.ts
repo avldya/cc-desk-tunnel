@@ -25,6 +25,7 @@ async function open(page: import('@playwright/test').Page, finished: boolean) {
     updatedAt: now,
     activeRun: { id: runId, status: 'running', connectionId },
   };
+  const queued: { compact: boolean; finish: (ok: boolean) => void }[] = [];
   await page.routeWebSocket('ws://127.0.0.1:18894/ws', (route) => {
     const reply = (value: unknown) => route.send(JSON.stringify(value));
     let sequence = 0;
@@ -82,6 +83,19 @@ async function open(page: import('@playwright/test').Page, finished: boolean) {
           events,
         });
       }
+      if (message.type === 'queue.add') {
+        queued.push({
+          compact: message.compact,
+          finish: (ok) =>
+            reply({
+              type: 'response',
+              requestId: message.requestId,
+              ok,
+              message: ok ? undefined : 'Queue rejected',
+            }),
+        });
+        return;
+      }
       reply({ type: 'response', requestId: message.requestId, ok: true });
     });
   });
@@ -98,6 +112,7 @@ async function open(page: import('@playwright/test').Page, finished: boolean) {
     .filter({ hasText: session.title })
     .locator('.session-select')
     .click();
+  return queued;
 }
 
 test('a compaction under way is one line with its timer, not a notice per status', async ({
@@ -123,4 +138,26 @@ test('what is said after a compaction comes under it', async ({ page }) => {
     .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim().slice(0, 7)));
   expect(order).toEqual(['压缩之前说的。', '上下文已自动压', '压缩之后说的。']);
   await page.screenshot({ path: resolve(screenshots, 'compaction-done.png') });
+});
+
+test('a compact command during a run keeps its draft until the queue accepts it', async ({
+  page,
+}) => {
+  const queued = await open(page, true);
+  const input = page.getByRole('textbox', { name: '消息' });
+  await input.fill('/compact');
+  await input.press('Enter');
+  await expect.poll(() => queued[0]?.compact).toBe(true);
+  await expect(input).toHaveValue('/compact');
+  queued[0]!.finish(false);
+  await expect(page.getByText('Queue rejected', { exact: true })).toBeVisible();
+  await expect(input).toHaveValue('/compact');
+
+  // Picking a partial command again should clear only that draft after acknowledgement.
+  await input.fill('/comp');
+  await input.press('Enter');
+  await expect.poll(() => queued[1]?.compact).toBe(true);
+  await expect(input).toHaveValue('/comp');
+  queued[1]!.finish(true);
+  await expect(input).toHaveValue('');
 });

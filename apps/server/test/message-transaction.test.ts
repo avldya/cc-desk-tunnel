@@ -8,8 +8,9 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { WebSocket } from 'ws';
 import { PROTOCOL_VERSION, serverMessageSchema } from '@cc-desk-tunnel/protocol';
-import type { EventPayload, SessionEvent } from '@cc-desk-tunnel/protocol';
-import type { ClaudeOptions, ClaudeRun } from '../src/claude.ts';
+import type { EventPayload, MessageQueue, SessionEvent } from '@cc-desk-tunnel/protocol';
+import { quotas, type ClaudeOptions, type ClaudeRun } from '../src/claude.ts';
+import { API_KEY_VARIABLE } from '../src/credentials.ts';
 import { ServiceEvents } from '../src/service-events.ts';
 import { SessionStore } from '../src/store.ts';
 import { defaultCertificate } from './fixtures/web-certificates.ts';
@@ -18,7 +19,9 @@ import { defaultCertificate } from './fixtures/web-certificates.ts';
 // stream one at a time, without starting a CLI, model or execution channel on any platform.
 export * from '../src/claude.ts';
 const runs: ClaudeRun[] = [];
-export async function runClaude(_options: ClaudeOptions, run: ClaudeRun) {
+const launches: ClaudeOptions[] = [];
+export async function runClaude(options: ClaudeOptions, run: ClaudeRun) {
+  launches.push(options);
   runs.push(run);
   await once(run.signal, 'abort');
   return 'cancelled';
@@ -53,12 +56,14 @@ async function fixture(t: TestContext, seed?: (store: SessionStore) => void) {
     tls: { cert: Buffer.from(defaultCertificate.cert), key: Buffer.from(defaultCertificate.key) },
     tunnel: {},
     files: false,
+    maxRuns: 2,
   });
   const sockets: WebSocket[] = [];
   t.after(async () => {
     for (const socket of sockets) socket.terminate();
     await server.close();
     runs.length = 0;
+    launches.length = 0;
     rmSync(dataDir, { recursive: true, force: true });
   });
   const url = await server.listen(0);
@@ -68,12 +73,14 @@ async function fixture(t: TestContext, seed?: (store: SessionStore) => void) {
     sockets.push(socket);
     const frames = on(socket, 'message', { signal: AbortSignal.timeout(10_000), close: ['close'] });
     const events: SessionEvent[] = [];
+    const queues: MessageQueue[] = [];
     const updated: string[] = [];
     async function next() {
       const frame = await frames.next();
       assert.ok(!frame.done);
       const message = serverMessageSchema.parse(JSON.parse(frame.value[0].toString()));
       if (message.type === 'session.event') events.push(message.event);
+      if (message.type === 'session.queue') queues.push(message.queue);
       if (message.type === 'session.updated' && message.session.activeRun)
         updated.push(message.session.id);
       return message;
@@ -97,9 +104,9 @@ async function fixture(t: TestContext, seed?: (store: SessionStore) => void) {
         if (reply.type === 'response' && reply.requestId === requestId) return reply;
       }
     }
-    return { request, events, updated };
+    return { request, events, updated, queues };
   }
-  return { connect, store: server.store };
+  return { connect, store: server.store, serverModule };
 }
 
 test('first and additional native inputs commit before subscribers, plugins and the SDK see them', async (t) => {
@@ -339,4 +346,108 @@ test('retries after a restart expose interrupted legacy sends without replaying 
     assert.deepEqual(store.get(command.sessionId).events, events);
   }
   assert.equal(runs.length, 0);
+});
+
+test('a failed queue.send keeps the draft and the one-time move notice until a committed retry', async (t) => {
+  const { connect, store } = await fixture(t);
+  const sender = await connect();
+  const created = await sender.request({ type: 'server.session.create', title: 'from queue' });
+  assert.ok(created.ok && created.sessionId);
+  const sessionId = created.sessionId;
+  const device = store.get(sessionId).session.device!;
+  store.promptValues(sessionId);
+  store.move(sessionId, join(store.directory, 'moved'), device);
+
+  // The command must reach the CLI as a command, even with a project change pending.
+  const text = '/project:check arguments';
+  assert.ok((await sender.request({ type: 'message.send', sessionId, text })).ok);
+  const [run] = runs;
+  const input = run.input.stream();
+  assert.equal((await input.next()).value?.message.content, text);
+  assert.equal(store.get(sessionId).session.prompt?.told, undefined);
+
+  const itemId = randomUUID();
+  const draft = { type: 'queue.add', sessionId, itemId, text: 'continue here' };
+  assert.ok((await sender.request(draft)).ok);
+  const queue = store.queue(sessionId);
+  assert.deepEqual(
+    queue.items.map((item) => item.id),
+    [itemId],
+  );
+  const before = store.get(sessionId).events;
+  sender.queues.length = 0;
+  store.database.exec(
+    'CREATE TEMP TRIGGER fail_queued BEFORE INSERT ON events ' +
+      "WHEN json_extract(NEW.data, '$.payload.status') = 'submitted' " +
+      "BEGIN SELECT RAISE(ABORT, 'submission failed'); END",
+  );
+  const send = { type: 'queue.send', sessionId, itemId };
+  const failed = await sender.request(send);
+  assert.ok(!failed.ok && failed.code === 'internal_error');
+  assert.deepEqual(store.get(sessionId).events, before);
+  assert.deepEqual(store.queue(sessionId), queue);
+  assert.deepEqual(store.get(sessionId).session.queued, { count: 1, paused: false });
+  assert.equal(store.get(sessionId).session.prompt?.told, undefined);
+  assert.ok(sender.queues.every((snapshot) => snapshot.items[0]?.id === itemId));
+
+  store.database.exec('DROP TRIGGER fail_queued');
+  assert.ok((await sender.request(send)).ok);
+  assert.deepEqual(sender.queues.at(-1), { items: [], paused: false });
+  assert.deepEqual(store.queue(sessionId), { items: [], paused: false });
+  assert.equal(store.get(sessionId).session.queued, undefined);
+  assert.ok((await sender.request(draft)).ok);
+  const next = (await input.next()).value;
+  assert.equal(next?.uuid, itemId);
+  assert.match(String(next?.message.content), /moved this session.*moved.*\n\ncontinue here$/);
+  assert.equal(runs.length, 1);
+  assert.deepEqual(
+    store
+      .get(sessionId)
+      .events.flatMap(({ payload }) => (payload.type === 'message.user' ? [payload.text] : [])),
+    [text, draft.text],
+  );
+  run.input.close();
+  assert.equal((await input.next()).done, true);
+});
+
+// Only the account read is simulated. Saving, switching and selecting a credential use the real service.
+export const accountStatus = async () => ({ loggedIn: false });
+export const savedTokenMalformed = () => false;
+
+test('credential switches affect the next native run while logout remains blocked by active runs', async (t) => {
+  const { connect, serverModule } = await fixture(t);
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === './native-account.ts' && context.parentURL === serverModule)
+        return { shortCircuit: true, url: import.meta.url };
+      return next(specifier, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+  const sender = await connect();
+  const observer = await connect();
+  const start = async (title: string) => {
+    const created = await sender.request({ type: 'server.session.create', title });
+    assert.ok(created.ok && created.sessionId);
+    assert.ok(
+      (await sender.request({ type: 'message.send', sessionId: created.sessionId, text: title }))
+        .ok,
+    );
+  };
+  assert.ok((await observer.request({ type: 'quota.watch', active: true })).ok);
+  assert.equal(quotas.wanted(), true);
+  await start('subscription');
+  const key = 'sk-ant-api03-' + randomUUID();
+  assert.ok((await sender.request({ type: 'account.apiKey', key })).ok);
+  assert.equal(quotas.wanted(), false);
+  assert.equal(launches[0].environment?.[API_KEY_VARIABLE], undefined);
+  const blocked = await observer.request({ type: 'account.logout' });
+  assert.ok(!blocked.ok && blocked.code === 'native_busy');
+  await start('key');
+  assert.equal(launches[1].environment?.[API_KEY_VARIABLE], key);
+  assert.ok((await observer.request({ type: 'account.use', use: 'subscription' })).ok);
+  assert.equal(quotas.wanted(), true);
+  assert.equal(launches[1].environment?.[API_KEY_VARIABLE], key);
+  assert.ok((await observer.request({ type: 'quota.watch', active: false })).ok);
+  assert.equal(quotas.wanted(), false);
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -233,4 +233,108 @@ test('raw writes and commits on another connection invalidate cached answers', (
   } finally {
     other.close();
   }
+});
+
+test('queue summaries follow commits across connections, rollbacks, retries, device names and forks', (t) => {
+  const store = fixture(t);
+  const request = randomUUID();
+  const create = () => store.create(request, 'source', '/one', desktop);
+  const { id } = create();
+  const empty = store.directoryId();
+  assert.deepEqual(store.queue(id).items, []);
+  const queue = { paused: false, items: [{ id: randomUUID(), text: 'a draft' }] };
+  store.saveQueue(id, queue);
+  const pending = store.directoryId();
+  assert.notEqual(pending, empty);
+  store.queue(id).items.pop();
+  assert.deepEqual(store.queue(id), queue);
+  store.database.exec('BEGIN');
+  store.saveQueue(id, { paused: false, items: [] });
+  assert.equal(store.get(id).session.queued, undefined);
+  assert.equal(store.directoryId(), undefined);
+  store.database.exec('ROLLBACK');
+  assert.deepEqual(store.queue(id), queue);
+  const before = store.directoryId();
+  const other = new DatabaseSync(join(store.directory, 'sessions.sqlite'));
+  try {
+    other
+      .prepare('UPDATE queues SET data = ? WHERE session_id = ?')
+      .run(JSON.stringify({ ...queue, paused: true }), id);
+  } finally {
+    other.close();
+  }
+  assert.equal(store.queue(id).paused, true);
+  assert.notEqual(store.directoryId(), before);
+  const summary = { count: 1, paused: true };
+  assert.deepEqual(store.get(id).session.queued, summary);
+  assert.deepEqual(create().queued, summary);
+  assert.deepEqual(store.named({ ...desktop, name: 'renamed' })[0].queued, summary);
+  assert.deepEqual(store.list()[0].queued, summary);
+  const copy = store.fork(randomUUID(), id, randomUUID(), 'copy', false, { device: desktop });
+  assert.equal(copy.queued, undefined);
+  assert.deepEqual(store.queue(copy.id).items, []);
+  assert.equal(
+    store.database
+      .prepare("SELECT 1 FROM sessions WHERE json_type(metadata, '$.queued') IS NOT NULL")
+      .get(),
+    undefined,
+  );
+});
+
+test('a failed move rolls back shared memory and cached references in unrelated sessions', (t) => {
+  const store = fixture(t);
+  const project = store.create(randomUUID(), 'source', '/one', desktop);
+  const other = store.create(randomUUID(), 'other', '/two', laptop);
+  const selected = store.sessionMemory(other.id, { deviceId: desktop.id, path: '/one' });
+  const memory = store.memoryOf(selected);
+  const before = store.projects();
+  store.database.exec(`CREATE TEMP TRIGGER interrupt_move BEFORE UPDATE ON sessions
+    WHEN OLD.id = '${project.id}' BEGIN SELECT RAISE(ABORT, 'interrupted'); END`);
+  assert.throws(() => store.moveProject('/one', '/new', desktop), /interrupted/);
+  assert.deepEqual(store.projects(), before);
+  assert.deepEqual(store.get(other.id).session, selected);
+  assert.deepEqual(store.memoryOf(store.get(other.id).session), memory);
+  store.database.exec('DROP TRIGGER interrupt_move');
+  store.moveProject('/one', '/new', desktop);
+  assert.deepEqual(store.get(other.id).session.memory, { device: desktop.id, path: '/new' });
+  assert.deepEqual(store.memoryOf(store.get(other.id).session), memory);
+});
+
+test('the directory changes when a visible shared memory crosses its index limit outside SQLite', (t) => {
+  const store = fixture(t);
+  const session = store.create(randomUUID(), 'source', '/one', desktop);
+  store.register(laptop, '/two');
+  store.linkMemory(desktop.id, '/one', { deviceId: laptop.id, path: '/two' });
+  const index = join(store.memoryOf(session)!.directory, 'MEMORY.md');
+  const before = store.directoryId();
+  writeFileSync(index, 'small');
+  assert.equal(store.directoryId(), before);
+  writeFileSync(index, 'x'.repeat(26000));
+  const full = store.directoryId();
+  assert.notEqual(full, before);
+  assert.equal(store.directoryId(), full);
+  assert.ok(store.projects().every((project) => project.memory?.overfull));
+  writeFileSync(index, 'small again');
+  assert.notEqual(store.directoryId(), full);
+});
+
+test('project moves report each member and external memory selection once in its final state', (t) => {
+  const store = fixture(t);
+  const first = store.create(randomUUID(), 'first', '/one', desktop);
+  const both = store.create(randomUUID(), 'both', '/two', laptop);
+  const outside = store.create(randomUUID(), 'outside', '/two', laptop);
+  store.create(randomUUID(), 'unrelated', '/one', laptop);
+  for (const { id } of [both, outside])
+    store.sessionMemory(id, { deviceId: desktop.id, path: '/one' });
+  store.move(both.id, '/one', desktop);
+  const members = store.list().filter(({ id }) => id === first.id || id === both.id);
+  const changed = store.moveProject('/one', '/new', desktop);
+  assert.deepEqual(
+    changed,
+    [...members, outside].map(({ id }) => store.get(id).session),
+  );
+  for (const { id } of [both, outside])
+    assert.deepEqual(store.get(id).session.memory, { device: desktop.id, path: '/new' });
+  assert.equal(store.get(both.id).session.projectPath, '/new');
+  assert.equal(store.get(outside.id).session.projectPath, '/two');
 });

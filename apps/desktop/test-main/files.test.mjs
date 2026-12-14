@@ -14,7 +14,7 @@ import { Duplex, PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import ssh2 from 'ssh2';
 import { FILES_TARGET_ENV } from '@cc-desk-tunnel/protocol';
-import { createFiles } from '../electron/files.mjs';
+import { createFiles, sftpRead } from '../electron/files.mjs';
 import { FileService, sftpPath } from '../../server/src/files.ts';
 import { failureText } from '../electron/words.mjs';
 // What a failure says, in the catalogs' source language: the tests read its words.
@@ -318,6 +318,105 @@ test(
 );
 
 test(
+  'reads a file of many pieces up to the limit asked for, here and on the service',
+  { skip, timeout: 30000 },
+  async (t) => {
+    const f = await fixture(t);
+    const big = Buffer.alloc(3 * 1024 * 1024 + 5);
+    for (let index = 0; index < big.length; index++)
+      big[index] = (index * 31 + (index >> 15)) & 255;
+    for (const directory of [f.local, f.remote]) {
+      writeFileSync(join(directory, 'big.bin'), big);
+      writeFileSync(join(directory, 'empty'), '');
+    }
+    for (const [target, at] of [
+      ['server', (name) => f.at(join(f.remote, name))],
+      ['local', (name) => join(f.local, name)],
+    ]) {
+      for (const [limit, length] of [
+        [undefined, 2 * 1024 * 1024],
+        [10 * 1024 * 1024, big.length],
+        [3, 3],
+      ]) {
+        const read = await f.files.read(target, at('big.bin'), limit);
+        assert.ok(read.bytes.equals(big.subarray(0, length)), `${target} ${limit}`);
+        assert.deepEqual([read.size, read.truncated], [big.length, length < big.length]);
+      }
+      const empty = await f.files.read(target, at('empty'));
+      assert.deepEqual([empty.bytes.length, empty.size, empty.truncated], [0, 0, false]);
+      await assert.rejects(f.files.read(target, at('gone')), told(/不存在/));
+    }
+  },
+);
+
+// An SFTP server of its own, over a file in memory, that answers as told: less than asked for, or that the file has
+// ended before the size it gave.
+function fakeSftp(content, { size = content.length, short = () => false } = {}) {
+  const asked = [];
+  const sftp = {
+    asked,
+    closed: 0,
+    stat: (_file, done) => setImmediate(done, null, { size }),
+    open: (_file, _flags, done) => setImmediate(done, null, Buffer.from('h')),
+    close: (_handle, done) => (sftp.closed++, setImmediate(done)),
+    read(_handle, buffer, offset, length, position, done) {
+      asked.push([position, length]);
+      const count = Math.max(
+        0,
+        Math.min(length, content.length - position, short(asked.length) || length),
+      );
+      if (count) content.copy(buffer, offset, position, position + count);
+      setImmediate(done, null, count);
+    },
+  };
+  return sftp;
+}
+
+test('reads over SFTP all at once, asking again for what a short read left and ending where the file ends', async () => {
+  const content = Buffer.alloc(100 * 1024);
+  for (let index = 0; index < content.length; index++) content[index] = index % 251;
+  // Four pieces asked for together; the first comes back short, and its rest is asked for once more.
+  const shortly = fakeSftp(content, { short: (nth) => nth === 1 && 20000 });
+  const whole = await sftpRead(shortly, '/f', 10 * 1024 * 1024);
+  assert.ok(whole.bytes.equals(content));
+  assert.equal(whole.size, content.length);
+  assert.deepEqual(
+    shortly.asked.slice(0, 4).map(([position]) => position),
+    [0, 32768, 65536, 98304],
+  );
+  assert.deepEqual(shortly.asked.slice(4), [[20000, 32768 - 20000]]);
+  assert.equal(shortly.closed, 1);
+  // Shorter than it was when its size was asked: what there is, and the size it gave.
+  const shrunk = fakeSftp(content.subarray(0, 70000), { size: content.length });
+  const cut = await sftpRead(shrunk, '/f', 10 * 1024 * 1024);
+  assert.ok(cut.bytes.equals(content.subarray(0, 70000)));
+  assert.equal(cut.size, content.length);
+  assert.equal(shrunk.asked.length, 5);
+  // Up to the limit only.
+  const limited = fakeSftp(content);
+  assert.equal((await sftpRead(limited, '/f', 50000)).bytes.length, 50000);
+  assert.deepEqual(limited.asked, [
+    [0, 32768],
+    [32768, 50000 - 32768],
+  ]);
+  // One the system makes up as it is read says it is empty, and is read to its end all the same.
+  const made = fakeSftp(content.subarray(0, 40000), { size: 0 });
+  const madeUp = await sftpRead(made, '/proc/f', 10 * 1024 * 1024);
+  assert.ok(madeUp.bytes.equals(content.subarray(0, 40000)));
+  assert.deepEqual(
+    made.asked.map(([position]) => position),
+    [0, 32768, 40000],
+  );
+  assert.equal(made.closed, 1);
+  // A file that opens but cannot be looked at is closed again.
+  const unseen = fakeSftp(content);
+  unseen.stat = (_file, done) =>
+    setImmediate(done, Object.assign(new Error('denied'), { code: 3 }));
+  await assert.rejects(sftpRead(unseen, '/f', 1024), /denied/);
+  assert.deepEqual([unseen.asked.length, unseen.closed], [0, 1]);
+});
+
+test(
   'copies between this computer and the service, folders whole, resuming a copy that stopped',
   { skip, timeout: 30000 },
   async (t) => {
@@ -374,17 +473,26 @@ test(
   async (t) => {
     const f = await fixture(t);
     writeFileSync(join(f.local, 'huge.bin'), Buffer.alloc(40 * 1024 * 1024, 1));
+    const sessions = [];
+    observeSftp(t, (channel) => sessions.push(channel));
+    await f.files.list('server', f.at(f.remote));
     const controller = new AbortController();
     const copy = f.files.transfer({
       from: { target: 'local', paths: [join(f.local, 'huge.bin')] },
       to: { target: 'server', dir: f.at(f.remote) },
-      progress: ({ done }) => done > 1024 * 1024 && controller.abort(),
+      // At the first bytes told of: progress is told ten times a second at most, and a fast computer has
+      // written all of it by the second time.
+      progress: ({ done }) => done > 0 && controller.abort(),
       signal: controller.signal,
     });
     await assert.rejects(copy, (error) => error.cancelled === true);
     const kept = statSync(join(f.remote, 'huge.bin')).size;
     assert.ok(kept > 0 && kept < 40 * 1024 * 1024, `kept ${kept}`);
-    // The panel's own session is still there.
+    // The panel's own session still lists and reads the partial file without reopening SSH or SFTP.
     assert.equal((await f.files.list('server', f.at(f.remote))).length, 1);
+    const preview = await f.files.read('server', f.at(join(f.remote, 'huge.bin')), 1024);
+    assert.deepEqual(preview.bytes, Buffer.alloc(Math.min(kept, 1024), 1));
+    assert.equal(f.opened(), 1);
+    assert.equal(sessions.length, 2);
   },
 );

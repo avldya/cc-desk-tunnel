@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 // Unsent text is the user's work: it is kept per session and written to disk shortly after every edit,
 // so switching sessions, closing the window or a crash does not lose it.
 export type Drafts = Record<string, string>;
+type DraftUpdate = (current: string) => string;
+type PendingEdits = string | { updates: DraftUpdate[]; base?: string };
 const storageKey = 'proxy-drafts';
 const delay = 300;
 
@@ -32,7 +34,7 @@ export function useDrafts() {
   const latest = useRef(drafts);
   const loaded = useRef(false);
   // Empty edits count too: a clear while reading must hide an older saved draft.
-  const edits = useRef<Drafts>({});
+  const edits = useRef(new Map<string, PendingEdits>());
   const revisions = useRef(new Map<string, number>());
   const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const flush = useCallback(() => {
@@ -58,8 +60,16 @@ export function useDrafts() {
       if (!current) return;
       loaded.current = true;
       // Text typed while the saved drafts were being read wins over what was saved.
-      change({ ...saved, ...edits.current });
-      edits.current = {};
+      for (const [id, edit] of edits.current) {
+        if (typeof edit === 'string') saved[id] = edit;
+        else {
+          // A withdrawn message or a browser reference appends to the unseen draft.
+          edit.base = saved[id] ?? '';
+          saved[id] = edit.updates.reduce((value, update) => update(value), edit.base);
+        }
+      }
+      edits.current.clear();
+      change(saved);
     });
     window.addEventListener('pagehide', flush);
     return () => {
@@ -69,17 +79,32 @@ export function useDrafts() {
     };
   }, [change, flush]);
   const setDraft = useCallback(
-    (sessionId: string, text: string) => {
-      if (!loaded.current) edits.current[sessionId] = text;
+    (sessionId: string, text: string | DraftUpdate) => {
+      const next = typeof text === 'string' ? text : text(latest.current[sessionId] ?? '');
+      if (!loaded.current) {
+        const pending = edits.current.get(sessionId);
+        // Once the user explicitly replaces the text, the saved value no longer matters.
+        if (typeof text === 'string' || typeof pending === 'string')
+          edits.current.set(sessionId, next);
+        else if (pending) pending.updates.push(text);
+        else edits.current.set(sessionId, { updates: [text] });
+      }
       revisions.current.set(sessionId, (revisions.current.get(sessionId) ?? 0) + 1);
-      change({ ...latest.current, [sessionId]: text });
+      change({ ...latest.current, [sessionId]: next });
     },
     [change],
   );
   const clearOnSuccess = (sessionId: string) => {
     const revision = revisions.current.get(sessionId);
+    const pending = edits.current.get(sessionId);
     return () => {
-      if (revisions.current.get(sessionId) === revision) setDraft(sessionId, '');
+      if (revisions.current.get(sessionId) !== revision) return;
+      // Only the visible additions were sent. Keep the original draft whether the read
+      // finished before the acknowledgement or is still outstanding.
+      if (typeof pending === 'object') {
+        setDraft(sessionId, pending.base ?? '');
+        if (!loaded.current) edits.current.delete(sessionId);
+      } else setDraft(sessionId, '');
     };
   };
   return [drafts, setDraft, clearOnSuccess] as const;

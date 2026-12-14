@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +9,7 @@ import { test, type TestContext } from 'node:test';
 import { WebSocket } from 'ws';
 import { PROTOCOL_VERSION, serverMessageSchema } from '@cc-desk-tunnel/protocol';
 import { createProxyServer } from '../src/server.ts';
+import { memoryDirectory } from '../src/shared-memory.ts';
 
 async function directory(t: TestContext) {
   const dataDir = mkdtempSync(join(tmpdir(), 'ccdt-directory-'));
@@ -91,4 +92,53 @@ test('a project change from another database handle invalidates a held directory
   assert.equal(f.store.history(f.session.id, randomUUID()).session.title, 'external');
   f.store.mute(f.session.id, true);
   assert.equal(f.store.list()[0]?.title, 'external');
+});
+
+test('a reconnect sees queue counts and pauses but no queued message bodies in the directory', async (t) => {
+  const f = await directory(t);
+  const prior = await f.ready();
+  const items = [{ id: randomUUID(), text: 'only visible to subscribers' }];
+  f.store.saveQueue(f.session.id, { items, paused: false });
+  const queued = await f.ready(prior.directoryId);
+  assert.deepEqual(queued.sessions[0]?.queued, { count: 1, paused: false });
+  assert.ok(!JSON.stringify(queued).includes(items[0]!.text));
+  assert.equal((await f.ready(queued.directoryId)).directoryUnchanged, true);
+  f.store.saveQueue(f.session.id, { items, paused: true });
+  const paused = await f.ready(queued.directoryId);
+  assert.deepEqual(paused.sessions[0]?.queued, { count: 1, paused: true });
+  f.store.saveQueue(f.session.id, { items: [], paused: false });
+  const cleared = await f.ready(paused.directoryId);
+  assert.equal(cleared.sessions[0]?.id, f.session.id);
+  assert.equal(cleared.sessions[0]?.queued, undefined);
+});
+
+test('a shared memory index can change the directory without any SQLite write', async (t) => {
+  const f = await directory(t);
+  const device = f.session.device!;
+  const path = 'D:\\second';
+  f.store.register(device, path);
+  f.store.linkMemory(device.id, path, { deviceId: device.id, path: f.session.projectPath });
+  const prior = await f.ready();
+  const group = prior.projects[0]?.memory?.group;
+  assert.ok(group && prior.directoryId);
+  assert.equal(prior.projects.length, 2);
+  const index = join(memoryDirectory(f.dataDir, group), 'MEMORY.md');
+  // Equal byte counts, different numbers of lines. A file-size check alone would miss this.
+  writeFileSync(index, 'a'.repeat(402));
+  assert.equal((await f.ready(prior.directoryId)).directoryUnchanged, true);
+  writeFileSync(index, 'a\n'.repeat(201));
+  const full = await f.ready(prior.directoryId);
+  assert.notEqual(full.directoryId, prior.directoryId);
+  assert.deepEqual(
+    full.projects.map((project) => project.memory?.overfull),
+    [true, true],
+  );
+  assert.equal((await f.ready(full.directoryId)).directoryUnchanged, true);
+  rmSync(index);
+  const cleared = await f.ready(full.directoryId);
+  assert.notEqual(cleared.directoryId, full.directoryId);
+  assert.deepEqual(
+    cleared.projects.map((project) => project.memory?.overfull),
+    [undefined, undefined],
+  );
 });

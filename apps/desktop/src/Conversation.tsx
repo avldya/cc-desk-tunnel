@@ -24,6 +24,7 @@ import {
   LoaderCircle,
   MessageSquare,
   CornerDownRight,
+  PanelRight,
   Pencil,
   Plus,
   Search,
@@ -52,12 +53,25 @@ import type { Compact, Notice, TranscriptItem, Turn, Work } from './transcript.t
 import { CopyButton, copyText } from './copy.tsx';
 import { messageTime } from './messageTime.ts';
 import TurnStats from './TurnStats.tsx';
-import ConversationFind, { SearchExpanded } from './ConversationFind.tsx';
+import ConversationFind, {
+  createFindStore,
+  FindContext,
+  useReveals,
+  useSearching,
+} from './ConversationFind.tsx';
+import type { FindParts } from './ConversationFind.tsx';
 import { IconButton, Menu, Modal } from './ui.tsx';
 import { isMac } from './platform.ts';
 import type { MenuItem, MenuPosition } from './ui.tsx';
-import { elsewhereText, isPicture, LinkPlace, linkTarget, localPicture } from './links.ts';
-import type { Link } from './links.ts';
+import {
+  elsewhereText,
+  filesWhere,
+  isPicture,
+  LinkPlace,
+  linkTarget,
+  localPicture,
+} from './links.ts';
+import type { FilesWhere, Link, Place } from './links.ts';
 import { followLink, linkMenu } from './linkActions.ts';
 import { pictureUrl, toolPictures } from './pictures.ts';
 import { Picture, PictureDialog } from './Picture.tsx';
@@ -111,28 +125,48 @@ const icons: Record<Category, typeof Wrench> = {
   other: Wrench,
 };
 
-// A fold that the reader controls, except while something inside needs an answer.
+// What a find may look for in a call: its input, and its output as shown.
+const toolParts = (tool: Tool): FindParts => [
+  ['toolInput', tool.input],
+  ['toolOutput', tool.output || tool.liveOutput],
+];
+// What a find may look for in the steps a fold holds.
+const stepParts = (steps: Turn['steps']): FindParts =>
+  steps.flatMap((step): FindParts => {
+    if (step.kind === 'work')
+      return step.items.flatMap((item) =>
+        item.kind === 'tool' ? toolParts(item) : [['thinking', item.text] as const],
+      );
+    if (step.kind === 'assistant' || step.kind === 'notice' || step.kind === 'note')
+      return [['assistant', step.text]];
+    return [];
+  });
+
+// A fold that the reader controls, except while something inside needs an answer, or may hold what is being found.
 function Fold({
   className,
   forced = false,
+  find = [],
   summary,
   children,
 }: {
   className: string;
   forced?: boolean;
+  // What is inside, for a find to open the fold when it could be there.
+  find?: FindParts;
   // Given whether the fold is open, for a heading that shows what the open fold would show twice.
   summary: React.ReactNode | ((shown: boolean) => React.ReactNode);
   children: () => React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const searching = useContext(SearchExpanded);
-  const shown = open || forced || searching;
+  const found = useReveals(find);
+  const shown = open || forced || found;
   return (
     <details className={className} open={shown}>
       <summary
         onClick={(event) => {
           event.preventDefault();
-          if (!forced && !searching) setOpen(!open);
+          if (!forced && !found) setOpen(!open);
         }}
       >
         <ChevronRight className="fold-chevron" />
@@ -144,8 +178,17 @@ function Fold({
 }
 
 // What a link leads to, beside it: shown while the pointer rests on the link, and after a click with what came of
-// it (a note), so that why a path cannot be opened is read where it was clicked.
-type LinkCard = { top: number; left: number; above: boolean; link: Link; note?: string };
+// it (a note). It names the target and no more: a click, the key held and the menu are what links do anywhere.
+// A path elsewhere also says where it is, briefly, marked when a click cannot show it (`files`: it can).
+type LinkCard = {
+  top: number;
+  left: number;
+  above: boolean;
+  link: Link;
+  note?: string;
+  files?: boolean;
+};
+
 function LinkCardView({ card }: { card: LinkCard }) {
   const t = useT();
   const { link, note } = card;
@@ -155,12 +198,8 @@ function LinkCardView({ card }: { card: LinkCard }) {
       : link.kind === 'path' && link.line
         ? `${link.path}:${link.line}`
         : link.path;
-  const hint =
-    link.kind === 'web'
-      ? t('session:link.webHint', { key: commandKey ? '⌘' : 'Ctrl' })
-      : link.kind === 'path'
-        ? t('session:link.pathHint')
-        : t('session:link.elsewhereHint', { reason: elsewhereText(t, link.reason) });
+  const where = link.kind === 'elsewhere' && link.reason !== 'away' ? link : null;
+  const shown = !!where && !!card.files && !!filesWhere(where);
   return (
     <div
       className={`link-card${card.above ? ' above' : ''}`}
@@ -171,7 +210,9 @@ function LinkCardView({ card }: { card: LinkCard }) {
       {note ? (
         <strong>{note}</strong>
       ) : (
-        <small className={link.kind === 'elsewhere' ? 'link-card-warn' : undefined}>{hint}</small>
+        where && (
+          <small className={shown ? undefined : 'link-card-warn'}>{elsewhereText(t, where)}</small>
+        )
       )}
     </div>
   );
@@ -317,6 +358,7 @@ function ToolRow({ tool, active, live }: { tool: Tool; active: boolean; live: Li
     <Fold
       className={`tool ${failed ? 'failed' : ''}`}
       forced={approval}
+      find={toolParts(tool)}
       summary={
         <span className="tool-heading">
           {running ? <LoaderCircle className="spinning" /> : <Icon />}
@@ -346,11 +388,11 @@ function ToolRow({ tool, active, live }: { tool: Tool; active: boolean; live: Li
       {() => (
         <div className="tool-detail">
           <CopyButton text={tool.input} label={t('session:tool.copyInput')} />
-          <pre className="tool-input" data-search-content>
+          <pre className="tool-input" data-search-content="toolInput">
             {tool.input}
           </pre>
           {tool.liveOutput && !tool.output && (
-            <pre className="tool-output" data-search-content>
+            <pre className="tool-output" data-search-content="toolOutput">
               {tool.liveOutput}
             </pre>
           )}
@@ -359,7 +401,7 @@ function ToolRow({ tool, active, live }: { tool: Tool; active: boolean; live: Li
               {pictures.text && (
                 <>
                   <CopyButton text={pictures.text} label={t('session:tool.copyOutput')} />
-                  <pre className="tool-output" data-search-content>
+                  <pre className="tool-output" data-search-content="toolOutput">
                     {pictures.text}
                   </pre>
                 </>
@@ -378,10 +420,13 @@ function ToolRow({ tool, active, live }: { tool: Tool; active: boolean; live: Li
             tool.output && (
               <>
                 <CopyButton text={tool.output} label={t('session:tool.copyOutput')} />
-                <pre className="tool-output" data-search-content>
-                  {tool.exitCode !== null &&
-                    tool.exitCode !== undefined &&
-                    `${t('session:tool.exitCode', { code: tool.exitCode })}\n`}
+                <pre className="tool-output" data-search-content="toolOutput">
+                  {/* The program's own words, not the command's: not found by a search of its output. */}
+                  {tool.exitCode !== null && tool.exitCode !== undefined && (
+                    <span data-search-ignore>
+                      {`${t('session:tool.exitCode', { code: tool.exitCode })}\n`}
+                    </span>
+                  )}
                   {tool.output}
                 </pre>
               </>
@@ -472,6 +517,7 @@ function WorkItems({
           <Fold
             key={item.id}
             className="tool thinking-block"
+            find={[['thinking', item.text]]}
             summary={
               <span className="tool-heading">
                 <Brain />
@@ -481,7 +527,7 @@ function WorkItems({
             }
           >
             {() => (
-              <div className="message-content tool-detail" data-search-content>
+              <div className="message-content tool-detail" data-search-content="thinking">
                 <Rich text={item.text} />
               </div>
             )}
@@ -515,6 +561,7 @@ function WorkGroup({
     <Fold
       className="work"
       forced={waiting}
+      find={stepParts([work])}
       summary={(shown) => (
         <span className="work-heading">
           {running && <LoaderCircle className="spinning" />}
@@ -620,7 +667,11 @@ function Message({
           <CopyButton text={item.text} />
         </div>
       )}
-      <div className="message-content" data-search-content data-copy-text={item.text}>
+      <div
+        className="message-content"
+        data-search-content={user ? 'user' : 'assistant'}
+        data-copy-text={item.text}
+      >
         {user ? <Question text={item.text} /> : <Rich text={item.text} />}
       </div>
       {user && (
@@ -695,7 +746,7 @@ function NoticeLine({ item }: { item: Notice }) {
     <div
       className={`run-notice ${error ? 'failed' : ''}`}
       role={error ? 'alert' : 'status'}
-      data-search-content
+      data-search-content="assistant"
     >
       {item.text}
     </div>
@@ -812,6 +863,7 @@ function TurnView({
             <>
               <Fold
                 className="turn-process"
+                find={stepParts(turn.steps)}
                 summary={
                   <span className={turn.outcome}>
                     {[
@@ -877,6 +929,7 @@ export default function Conversation({
   edit,
   findRequest,
   here,
+  hosts,
   openInFiles,
   suggestions,
   suggest,
@@ -919,8 +972,17 @@ export default function Conversation({
   clock: Clock;
   // What the session's background tasks last said of themselves, by task.
   progress: Record<string, TaskProgress> | undefined;
-  // Shows a path in the file panel: one on this computer (`here`), or on the computer the session is on.
-  openInFiles?: (path: string, here: boolean) => void;
+  // Which computer a host before a path in a reply is (see links.ts).
+  hosts?: Place['host'];
+  // Shows a path in the file panel: one on this computer (`here`), the session's, the service's or another's, at
+  // its line or range; `at` is where it was clicked, for a choice of computers to be offered there.
+  openInFiles?: (
+    path: string,
+    where: FilesWhere,
+    line?: number,
+    endLine?: number,
+    at?: { x: number; y: number },
+  ) => void;
 }) {
   const t = useT();
   const read = useMemo(() => conversationReader(events, t), [events, t]);
@@ -952,7 +1014,7 @@ export default function Conversation({
     return last?.type === 'native.tasks' ? last.tasks : [];
   }, [events, session?.activeRun?.id]);
   const [findOpen, setFindOpen] = useState(false);
-  const [query, setQuery] = useState('');
+  const [findStore] = useState(createFindStore);
   const [loadError, setLoadError] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
   const [contextMenu, setContextMenu] = useState<
@@ -966,9 +1028,10 @@ export default function Conversation({
             projectPath: session.projectPath,
             here: here && !!window.desktop,
             browser: !window.desktop,
+            host: hosts,
           }
         : null,
-    [session?.projectPath, here],
+    [session?.projectPath, here, hosts],
   );
   const [linkCard, setLinkCard] = useState<LinkCard | null>(null);
   // The web address a plain click asks about.
@@ -979,6 +1042,7 @@ export default function Conversation({
     const box = element.getBoundingClientRect();
     const above = box.bottom + 110 > innerHeight;
     setLinkCard({
+      files: !!openInFiles,
       top: above ? box.top - 6 : box.bottom + 6,
       left: Math.max(8, Math.min(box.left, innerWidth - 368)),
       above,
@@ -988,14 +1052,13 @@ export default function Conversation({
   };
   const transcriptRoot = useRef<HTMLDivElement>(null);
   const lastFindRequest = useRef(findRequest);
-  const searching = findOpen && query.length > 0;
+  const searching = useSearching(findStore);
   const openFind = () => {
     leave();
     setFindOpen(true);
   };
   useEffect(() => {
     setFindOpen(false);
-    setQuery('');
     setLoadError('');
     setContextMenu(null);
     setCopyStatus('');
@@ -1128,9 +1191,10 @@ export default function Conversation({
     follow.current = true;
     setAway(false);
   };
-  const loadMore = () => {
+  // Whether the page came; a find looking back stops when it did not.
+  const loadMore = async () => {
     if (!session || !connected || !history?.hasEarlier || history.loadingEarlier || history.loading)
-      return;
+      return false;
     setLoadError('');
     if (scroll.current)
       prependAnchor.current = {
@@ -1138,11 +1202,15 @@ export default function Conversation({
         height: scroll.current.scrollHeight,
         top: scroll.current.scrollTop,
       };
-    void loadEarlier().catch((error: unknown) => {
-      if (shownSession.current !== session.id) return;
-      if (error instanceof Error && error.name === 'AbortError') return;
+    try {
+      await loadEarlier();
+      return true;
+    } catch (error) {
+      if (shownSession.current !== session.id) return false;
+      if (error instanceof Error && error.name === 'AbortError') return false;
       setLoadError(error instanceof Error ? error.message : t('session:history.earlierFailed'));
-    });
+      return false;
+    }
   };
   useLayoutEffect(() => {
     prependAnchor.current = null;
@@ -1178,7 +1246,7 @@ export default function Conversation({
   }, [session?.id, findOpen]);
 
   return (
-    <SearchExpanded.Provider value={searching}>
+    <FindContext.Provider value={findStore}>
       {session && (
         <div className="conversation-tools">
           <span role="status">{copyStatus}</span>
@@ -1189,15 +1257,18 @@ export default function Conversation({
       )}
       {findOpen && session && (
         <ConversationFind
+          store={findStore}
           root={transcriptRoot}
           scroll={scroll}
-          query={query}
-          change={setQuery}
           request={findRequest}
-          partial={!!history?.hasEarlier}
+          history={{
+            hasEarlier: !!history?.hasEarlier,
+            busy: !!history?.loading || !!history?.loadingEarlier,
+            first: history?.firstSequence ?? 0,
+          }}
+          loadEarlier={loadMore}
           close={() => {
             setFindOpen(false);
-            setQuery('');
             scroll.current?.focus();
           }}
         />
@@ -1268,7 +1339,14 @@ export default function Conversation({
                     ? [
                         {
                           label: t('session:link.showInFiles'),
-                          run: () => openInFiles(link.path, link.kind === 'path'),
+                          icon: <PanelRight />,
+                          run: () =>
+                            openInFiles(
+                              link.path,
+                              filesWhere(link) ?? 'session',
+                              link.line,
+                              link.endLine,
+                            ),
                         },
                       ]
                     : []),
@@ -1286,9 +1364,24 @@ export default function Conversation({
           event.preventDefault();
           const link = anchor.dataset.link ? linkTarget(anchor.dataset.link, place) : null;
           clearTimeout(resting.current);
-          if (link?.kind === 'web' && !(commandKey ? event.metaKey : event.ctrlKey)) {
+          const held = commandKey ? event.metaKey : event.ctrlKey;
+          const where = link && filesWhere(link);
+          if (link?.kind === 'web' && !held) {
             setLinkCard(null);
             setLeaving(link.url);
+          } else if (
+            link &&
+            link.kind !== 'web' &&
+            where &&
+            openInFiles &&
+            !(held && link.kind === 'path')
+          ) {
+            // A file or folder is looked at in the file panel; the key held opens it in its own application.
+            setLinkCard(null);
+            openInFiles(link.path, where, link.line, link.endLine, {
+              x: event.clientX,
+              y: event.clientY,
+            });
           } else if (link) void followLink(link, (note) => showLink(anchor, link, note));
         }}
         onPointerOver={(event) => {
@@ -1318,7 +1411,7 @@ export default function Conversation({
           if (end && top > lastTop.current) rejoin();
           else if (!end && top < lastTop.current && (follow.current || !away)) leave();
           // Reading on upwards past what is loaded brings the page before it; a failed load waits for the button.
-          if (top < lastTop.current && top < 240 && !loadError) loadMore();
+          if (top < lastTop.current && top < 240 && !loadError) void loadMore();
           lastTop.current = top;
         }}
         onTouchStart={(event) => {
@@ -1336,7 +1429,7 @@ export default function Conversation({
           const down = touch.clientY - start.y;
           if (down > 40 && down > Math.abs(touch.clientX - start.x) * 1.5) {
             leave();
-            loadMore();
+            void loadMore();
           }
         }}
         onPointerDown={(event) => {
@@ -1372,7 +1465,7 @@ export default function Conversation({
             if (fromEnd(box) <= by + 40) rejoin();
           }
           // A loaded page shorter than the window cannot scroll, so the wheel itself asks for more.
-          if (event.deltaY < 0 && scroll.current?.scrollTop === 0 && !loadError) loadMore();
+          if (event.deltaY < 0 && scroll.current?.scrollTop === 0 && !loadError) void loadMore();
         }}
       >
         {!session ? (
@@ -1401,7 +1494,7 @@ export default function Conversation({
                 type="button"
                 className="history-load"
                 disabled={!connected || history.loadingEarlier || history.loading}
-                onClick={loadMore}
+                onClick={() => void loadMore()}
               >
                 <ArrowUpToLine />
                 {history.loadingEarlier
@@ -1590,6 +1683,6 @@ export default function Conversation({
           open={() => void followLink({ kind: 'web', url: leaving }, setCopyStatus)}
         />
       )}
-    </SearchExpanded.Provider>
+    </FindContext.Provider>
   );
 }

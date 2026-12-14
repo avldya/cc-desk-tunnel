@@ -129,9 +129,48 @@ function serviceKey(url) {
 }
 const shown = (url) => String(url).replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
 // What a connection is called in its window, its tray icon and the other windows.
+function describe(base, entry, login) {
+  const identity = identityOf(base, entry.id);
+  // Use one reading for the badge and the fallback name, even if another window is renaming the service.
+  const name = entry.name || identity?.name;
+  if (!name && login === undefined) login = loginOf(base, entry.id);
+  return { ...entry, label: name || shown(login?.url ?? ''), ...(identity && { identity }) };
+}
 function labelOf(base, entry) {
-  const login = entry.name ? null : loginOf(base, entry.id);
-  return entry.name || (login ? shown(login.url) : '');
+  return entry.name || describe(base, entry).label;
+}
+
+// The identity the connection's service last gave itself (see `serviceIdentitySchema` in the protocol), as its window
+// last saw it: for the other windows to show it, and for the connection's name where the user gave none.
+const identityFile = (base, id) => path.join(directory(base, id), 'identity.json');
+const COLORS = [
+  'violet',
+  'blue',
+  'cyan',
+  'green',
+  'lime',
+  'yellow',
+  'orange',
+  'red',
+  'pink',
+  'gray',
+];
+function identityOf(base, id) {
+  const value = readJson(identityFile(base, id));
+  if (
+    !value ||
+    typeof value.name !== 'string' ||
+    !value.name.trim() ||
+    value.name.length > 40 ||
+    !COLORS.includes(value.color) ||
+    (value.mark !== undefined && (typeof value.mark !== 'string' || value.mark.length > 16))
+  )
+    return undefined;
+  return { name: value.name, color: value.color, ...(value.mark ? { mark: value.mark } : {}) };
+}
+function saveIdentity(base, id, identity) {
+  if (!identity) rmSync(identityFile(base, id), { force: true });
+  else replace(identityFile(base, id), identity);
 }
 
 // Each process writes its ID into its profile while it runs. An ID the system gave to another program since
@@ -261,8 +300,7 @@ function accounts(base) {
     .map((entry) => {
       const login = loginOf(base, entry.id);
       return {
-        ...entry,
-        label: labelOf(base, entry),
+        ...describe(base, entry, login),
         url: login?.url ?? '',
         fingerprint: String(login?.fingerprint ?? ''),
         mode: login?.mode === 'local' ? 'local' : 'remote',
@@ -297,7 +335,7 @@ function busy(base, except, entries = list(base)) {
 
 // A poll (or a window boot) reads each label once. Nothing is cached across polls, including PIDs.
 function connectionSnapshot(base, except) {
-  const connections = list(base).map((entry) => ({ ...entry, label: labelOf(base, entry) }));
+  const connections = list(base).map((entry) => describe(base, entry));
   return { connections, busy: busy(base, except, connections) };
 }
 // Removing a connection removes what it kept on this computer: its sign-in, drafts, scheduled tasks and log.
@@ -313,9 +351,11 @@ function remove(base, id) {
     entries.filter((entry) => entry.id !== id),
   );
   rmSync(directory(base, id), { recursive: true, force: true });
-  try {
-    rmSync(partition(base, id), { recursive: true, force: true });
-  } catch {}
+  // The window's storage, and that of its built-in browser (see browser.mjs).
+  for (const name of [id, `browser-${id}`])
+    try {
+      rmSync(partition(base, name), { recursive: true, force: true });
+    } catch {}
 }
 
 // What a start of the program asks for: a connection named to sign in to, at once with `--sign-in`.
@@ -355,7 +395,7 @@ function tidy(base, now = Date.now()) {
   const partitions = path.join(base, 'Partitions');
   const known = new Set(list(base).map((entry) => entry.id));
   for (const name of existsSync(partitions) ? readdirSync(partitions) : [])
-    if (idPattern.test(name) && !known.has(name))
+    if (idPattern.test(name.replace(/^browser-/, '')) && !known.has(name.replace(/^browser-/, '')))
       try {
         rmSync(path.join(partitions, name), { recursive: true, force: true });
       } catch {}
@@ -478,7 +518,14 @@ function shed(base, id) {
 
 // What in the program's directory is this computer's; everything else there was the first connection's.
 const computer = ['settings.json', 'shared', 'connections', 'launchers'];
-const computerSettings = ['deviceId', 'closeToTray', 'trayHintShown', 'editor', 'workspaceRoots'];
+const computerSettings = [
+  'deviceId',
+  'closeToTray',
+  'allowBackgroundServices',
+  'trayHintShown',
+  'editor',
+  'workspaceRoots',
+];
 // What an earlier version's first connection leaves in the program's directory, once it has been used.
 const traces = ['Local Storage', 'logs', 'drafts.json', 'schedules.json'];
 // Moves the first connection of an earlier version out of the program's directory into one of its own, with its
@@ -536,6 +583,7 @@ module.exports = {
   create,
   directory,
   find,
+  identityOf,
   isPrimaryDesktop,
   labelOf,
   legacyProjects,
@@ -553,6 +601,7 @@ module.exports = {
   rename,
   role,
   running,
+  saveIdentity,
   serviceKey,
   setAutoLogin,
   shed,
