@@ -3,11 +3,15 @@
 \* union and supplies the actual browser allowlist from web-commands.ts.
 CONSTANT ActualBrowser
 DesktopOnly == {"account.login","account.token","account.code","account.cancel","account.logout",
+  "account.apiKey","account.apiKey.remove","account.use","identity.update",
+  "claude.versions.get","claude.versions.install","claude.versions.remove","claude.versions.use",
+  "project.memory.link","project.memory.unlink","session.memory","session.mcp","bg.restart","bg.rm",
   "settings.get","settings.update","compaction.update","device.shell","instructions.get",
   "instructions.update","service.update.check","service.update.install","project.move",
   "project.add","project.remove","project.rename","session.move","session.fork","terminal.open",
   "web.certificate.get","web.certificate.set","web.certificate.reset"}
 BrowserPolicy == {"server.session.create","session.create","session.subscribe","session.history",
+  "queue.add","queue.remove","queue.move","queue.send","queue.resume","bg.log","bg.stop",
   "session.status","session.stats","session.rename","session.delete","session.configure",
   "session.mute","session.compact","message.send","run.cancel","run.continue","run.task.stop",
   "terminal.close","terminal.send","run.task.background","approval.reply","approval.hold","usage.summary","usage.query",
