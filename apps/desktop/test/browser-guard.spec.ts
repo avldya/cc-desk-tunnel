@@ -385,7 +385,8 @@ const settle = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const downloaded = (name: string) => resolve(downloads, name);
 
 test('files come down for Claude only as the user set', async () => {
-  await browser.claude('open', { url: `${open.origin}/` });
+  const address = `${open.origin}/?guard-download`;
+  await browser.claude('open', { url: address });
   // Off: nothing is saved, by a link or by a file the page makes; nor can Claude's code turn it back on.
   await browser.user('settings', { agentDownloads: 'block' });
   for (const code of [
@@ -403,22 +404,56 @@ test('files come down for Claude only as the user set', async () => {
   expect(existsSync(downloaded('blob.txt'))).toBe(false);
   // Asked: held until the user answers; not allowed, it is not saved.
   await browser.user('settings', { agentDownloads: 'ask' });
-  const refusing = browser.run(`await click('#download'); await sleep(2500);`);
-  const question = await browser.asked('download');
-  expect(question.names).toEqual(['file.txt']);
-  expect(existsSync(downloaded('file.txt'))).toBe(false);
-  await browser.user('decide', question.id, 'deny');
-  expect((await refusing).text).toMatch(/was stopped: the user did not allow it/);
+  // A click returns before Electron finishes moving the approved file. A later notice belongs to
+  // the next tool result, so keep this call open until the panel reports this download's outcome.
+  const latest = async () => (await browser.state()).downloads[0];
+  const clickAndDecide = async (decision: 'deny' | 'once') => {
+    const previous = (await latest())?.id;
+    const reply = browser.run(`
+      await click('#download');
+      await page.waitForSelector('html[data-guard-done="${decision}"]');
+    `);
+    try {
+      const question = await browser.asked('download');
+      expect(question.names).toEqual(['file.txt']);
+      const pending = await latest();
+      expect(pending).toMatchObject({ name: 'file.txt', state: 'progressing' });
+      expect(pending.id).not.toBe(previous);
+      expect(existsSync(downloaded('file.txt'))).toBe(false);
+      await browser.user('decide', question.id, decision);
+      await expect.poll(latest, { timeout: 10_000 }).toMatchObject({
+        id: pending.id,
+        state: decision === 'once' ? 'completed' : 'cancelled',
+      });
+    } finally {
+      await browser.inTab(
+        address,
+        `document.documentElement.dataset.guardDone = ${literal(decision)}`,
+      );
+    }
+    return reply;
+  };
+  expect((await clickAndDecide('deny')).text).toMatch(/was stopped: the user did not allow it/);
   expect(existsSync(downloaded('file.txt'))).toBe(false);
   // Allowed, it is, and Claude is told where.
-  const allowing = browser.run(`await click('#download'); await sleep(2500);`);
-  await browser.user('decide', (await browser.asked('download')).id, 'once');
-  expect((await allowing).text).toContain(`Downloaded file.txt to ${downloaded('file.txt')}`);
+  expect((await clickAndDecide('once')).text).toContain(
+    `Downloaded file.txt to ${downloaded('file.txt')}`,
+  );
   expect(readFileSync(downloaded('file.txt'), 'utf8')).toBe('file of Open');
   // On: without asking.
   rmSync(downloaded('file.txt'));
   await browser.user('settings', { agentDownloads: 'allow' });
-  await browser.run(`await click('#download'); await sleep(1500);`);
+  const previous = (await latest()).id;
+  await browser.run(`await click('#download');`);
+  await expect
+    .poll(
+      async () => {
+        const entry = await latest();
+        return entry?.id !== previous ? entry : undefined;
+      },
+      { timeout: 10_000 },
+    )
+    .toMatchObject({ name: 'file.txt', state: 'completed' });
   await expect.poll(() => existsSync(downloaded('file.txt'))).toBe(true);
   expect((await browser.state()).agent.prompts).toHaveLength(0);
 });

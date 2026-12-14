@@ -872,14 +872,15 @@ test('Claude’s pointer rests where it last was between steps, and the next ste
   const opened = await browser.claude('open', { url: address, newTab: true });
   const mine = /^Tab (\S+)/.exec(opened.text)![1]!;
   await browser.user('select', mine);
-  // A page of one colour, all of it a button that counts its clicks, whatever clicks it.
+  // On Windows the coloured edges of subpixel-rendered text can look like the pointer.
+  // Filter just the paragraph, leaving the overlaid pointer and the click target untouched.
   const lay = async (background: string, text: string) =>
     Number(
       (
         await browser.run(
           `return await page.evaluate(([background, text]) => {
              document.body.style.cssText = 'margin:0;height:100vh;font:15px/1.5 system-ui;color:' + (background === '#fff' ? '#222' : '#ddd') + ';background:' + background;
-             document.body.innerHTML = '<p style="position:absolute;left:24px;top:110px;width:80%">' + text + '</p><button id="under" style="position:absolute;inset:0;opacity:0" onclick="this.dataset.clicks = Number(this.dataset.clicks || 0) + 1"></button>';
+             document.body.innerHTML = '<p style="position:absolute;left:24px;top:110px;width:80%;filter:grayscale(1)">' + text + '</p><button id="under" style="position:absolute;inset:0;opacity:0" onclick="this.dataset.clicks = Number(this.dataset.clicks || 0) + 1"></button>';
              return innerWidth;
            }, ${JSON.stringify([background, text])});`,
           { tab: mine },
@@ -907,7 +908,9 @@ test('Claude’s pointer rests where it last was between steps, and the next ste
   });
   const clicks = async () =>
     Number(await browser.inTab(address, `document.getElementById('under').dataset.clicks || 0`));
-  // Fewer than 3 of Claude's colour is none of it: the edges of the page's own text have a few.
+  // Before the first move, the whole strip used for the rest, screenshot and glide checks is clean.
+  const strip = { ...around(from), x: 0, width };
+  expect(await claudePixels(await seenByUser(address), strip)).toBe(0);
 
   // While the step works, the arrow and its name.
   const working = browser.run(`await page.mouse.click(${from.x}, ${from.y}); await sleep(1500);`, {
