@@ -12,7 +12,7 @@
 
 ## 0.3.31
 
-Fork 的协议 37 候选构建，尚未发布。[整合决策、验证与回滚](docs/upstream-2026-12-17.md)
+Fork 的协议 37 候选构建，尚未发布。请使用同一提交构建的整套程序，内置升级渠道仍指向上游。[整合决策、验证与回滚](https://github.com/avldya/cc-desk-tunnel/blob/deaa40014a2adb8d6612a5c2f0c0d1ce6c75257f/docs/upstream-2026-12-17.md)
 
 ### 新增功能
 
