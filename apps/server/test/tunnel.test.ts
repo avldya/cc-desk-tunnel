@@ -321,6 +321,10 @@ test('device files change independently and only when their final bytes change',
   device.name = 'Study';
   publish();
   assert.equal(inode(hosts), initial[0]);
+  // The temporary file coexists with the file it replaces. An older inode may
+  // already be free for reuse, so check each replacement against its predecessor.
+  const renamed = inode(list);
+  assert.notEqual(renamed, initial[1]);
   assert.match(readFileSync(hosts, 'utf8'), /^Host device-work-pc\n/);
   assert.match(
     readFileSync(list, 'utf8'),
@@ -331,13 +335,15 @@ test('device files change independently and only when their final bytes change',
   device.ready = false;
   publish();
   assert.equal(inode(hosts), initial[0]);
-  assert.notEqual(inode(list), initial[1]);
+  const away = inode(list);
+  assert.notEqual(away, renamed);
   assert.match(readFileSync(list, 'utf8'), /\taway\t/);
   forwards.push({ id: 'web', port: 8080 });
   publish();
   assert.equal(inode(hosts), initial[0]);
   assert.match(readFileSync(list, 'utf8'), /\t8080:web\n$/);
   const forwarded = inode(list);
+  assert.notEqual(forwarded, away);
   port++;
   publish();
   assert.notEqual(inode(hosts), initial[0]);
