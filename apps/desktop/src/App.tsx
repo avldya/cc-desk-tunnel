@@ -28,6 +28,8 @@ import {
   Laptop,
   LogOut,
   Pencil,
+  ArrowDown,
+  ArrowUp,
   Pin,
   PinOff,
   Plus,
@@ -121,6 +123,7 @@ import {
   RenameProjectDialog,
   RenameSessionDialog,
 } from './SessionDialogs.tsx';
+import { RenameDeviceDialog } from './DeviceNames.tsx';
 import SettingsPage, { sectionName } from './SettingsPage.tsx';
 import type { Section } from './SettingsPage.tsx';
 import Sidebar from './Sidebar.tsx';
@@ -146,7 +149,7 @@ type OpenMenu = MenuPosition &
   (
     | { kind: 'session'; sessionId: string }
     | { kind: 'project'; deviceId: string; path: string }
-    | { kind: 'device'; deviceId: string; name: string }
+    | { kind: 'device'; deviceId: string; name: string; hostname?: string }
     | { kind: 'move'; sessionId: string }
     | { kind: 'bgSession'; entries: readonly SessionBgEntry[] }
     | { kind: 'settings' }
@@ -322,6 +325,11 @@ export function App({
   const [deleteSession, setDeleteSession] = useState<Session | null>(null);
   const [renameSession, setRenameSession] = useState<Session | null>(null);
   const [renameProject, setRenameProject] = useState<Project | null>(null);
+  const [renameDevice, setRenameDevice] = useState<{
+    id: string;
+    name: string;
+    hostname?: string;
+  } | null>(null);
   const [repointProject, setRepointProject] = useState<string | null>(null);
   // The project whose memory is shown, and the session whose memory is chosen (MemoryDialog.tsx).
   const [memoryProject, setMemoryProject] = useState<{ deviceId: string; path: string } | null>(
@@ -530,6 +538,8 @@ export function App({
     endLine?: number;
     at: number;
   } | null>(null);
+  // When the help last asked for a path to be typed in the file panel's bar.
+  const [filesTypeAt, setFilesTypeAt] = useState(0);
   // Which computer a host a reply writes before a path is, for the selected session.
   const hosts = useMemo(
     () => hostTargets(state.devices, state.device?.id, selected?.device?.id),
@@ -1275,8 +1285,12 @@ export function App({
     open('chat');
     if (target.doing === 'addProject') void addProject();
     else if (target.doing === 'newSession') void newSession();
-    else if (target.doing === 'files') {
+    else if (target.doing === 'files' || target.doing === 'filesPath') {
       setBgViewOpen(false);
+      if (target.doing === 'filesPath') {
+        setWebViewOpen(false);
+        setFilesTypeAt(Date.now());
+      }
       if (!prefs.filePanel.open) toggleFiles();
       setWebViewOpen(false);
     } else if (target.doing === 'bg') {
@@ -1719,13 +1733,19 @@ export function App({
         setError(error instanceof Error ? error.message : t('common:failed')),
       );
   }
-  function deviceMenu(deviceId: string): MenuItem[] {
-    const quiet = prefs.notify.quietDevices.includes(deviceId);
+  function deviceMenu(device: { id: string; name: string; hostname?: string }): MenuItem[] {
+    const quiet = prefs.notify.quietDevices.includes(device.id);
     return [
+      {
+        label: t('settings:devices.rename'),
+        icon: <Pencil />,
+        disabled: !connected,
+        run: () => setRenameDevice(device),
+      },
       {
         label: quiet ? t('nav:unquietThisDevice') : t('nav:quietThisDevice'),
         icon: quiet ? <Bell /> : <BellOff />,
-        run: () => setQuietDevice(deviceId, !quiet),
+        run: () => setQuietDevice(device.id, !quiet),
       },
     ];
   }
@@ -1910,11 +1930,36 @@ export function App({
       ? placeOf(selected)
       : null;
   const syncSides = syncing && sidesOf(syncing, state.device, state.devices, state.files);
+  // This computer's projects as the sidebar lists them: those pinned in this window (`pins`) first, each part in the
+  // service's order.
+  const projectOrder = (pins: string[]) => {
+    const first = (path: string) => (pins.includes(pathKey(path)) ? 0 : 1);
+    return projects.map((entry) => entry.path).toSorted((a, b) => first(a) - first(b));
+  };
+  // Every window and computer lists this computer's projects in this order; the pinned ones lead it, so that the
+  // others show them first too.
+  function orderProjects(paths: string[]) {
+    void act(async () => {
+      await client.request({ type: 'project.order', deviceId: state.device?.id, paths });
+    });
+  }
   function projectMenu(entry: Project): MenuItem[] {
     const { path } = entry;
     const here = entry.device.id === state.device?.id;
     const key = pathKey(path);
     const pinned = prefs.pinnedProjects.includes(key);
+    // A project moves up or down among this computer's, within the pinned ones or the rest.
+    const order = here ? projectOrder(prefs.pinnedProjects) : [];
+    const at = order.findIndex((item) => pathKey(item) === key);
+    const beside = (step: number) => {
+      const other = order[at + step];
+      return other !== undefined && prefs.pinnedProjects.includes(pathKey(other)) === pinned;
+    };
+    const move = (step: number) => {
+      const next = order.filter((item) => pathKey(item) !== key);
+      next.splice(at + step, 0, path);
+      orderProjects(next);
+    };
     const reached = state.devices.some((device) => device.id === entry.device.id && device.ready);
     return [
       {
@@ -1930,11 +1975,23 @@ export function App({
             {
               label: pinned ? t('nav:unpin') : t('nav:pin'),
               icon: pinned ? <PinOff /> : <Pin />,
-              run: () =>
-                setPrefs((value) => ({
-                  ...value,
-                  pinnedProjects: toggled(value.pinnedProjects, key),
-                })),
+              run: () => {
+                const pins = toggled(prefs.pinnedProjects, key);
+                setPrefs((value) => ({ ...value, pinnedProjects: pins }));
+                if (connected) orderProjects(projectOrder(pins));
+              },
+            },
+            {
+              label: t('session:project.moveUp'),
+              icon: <ArrowUp />,
+              disabled: !connected || !beside(-1),
+              run: () => move(-1),
+            },
+            {
+              label: t('session:project.moveDown'),
+              icon: <ArrowDown />,
+              disabled: !connected || !beside(1),
+              run: () => move(1),
             },
           ]
         : []),
@@ -2512,7 +2569,7 @@ export function App({
           : menu.kind === 'device'
             ? {
                 label: t('nav:deviceActions', { name: menu.name }),
-                items: deviceMenu(menu.deviceId),
+                items: deviceMenu({ id: menu.deviceId, name: menu.name, hostname: menu.hostname }),
               }
             : menu.kind === 'move'
               ? {
@@ -2685,7 +2742,11 @@ export function App({
         <Suspense fallback={null}>
           <HelpCenter
             article={place.article}
-            here={state.device?.name ?? t('common:device.here')}
+            here={
+              state.devices.find((device) => device.id === state.device?.id)?.name ??
+              state.device?.name ??
+              t('common:device.here')
+            }
             others={onlineOthers}
             browser={!!browser}
             version={version || state.service || ''}
@@ -2732,6 +2793,7 @@ export function App({
             createInProject={(path) => {
               void createInProject(path);
             }}
+            orderProjects={orderProjects}
             hereId={state.device?.id}
             createElsewhere={(deviceId, path) => {
               void createElsewhere(deviceId, path);
@@ -2751,7 +2813,13 @@ export function App({
                     })
             }
             deviceMenu={(device, position) =>
-              setMenu({ kind: 'device', deviceId: device.id, name: device.name, ...position })
+              setMenu({
+                kind: 'device',
+                deviceId: device.id,
+                name: device.name,
+                ...(device.hostname ? { hostname: device.hostname } : {}),
+                ...position,
+              })
             }
             footer={quotaFooter}
           />
@@ -3144,6 +3212,7 @@ export function App({
                     request: bgRequest,
                   }}
                   web={web ? { open: () => setWebViewOpen(true) } : undefined}
+                  typeAt={filesTypeAt}
                 />
               ) : (
                 <BgTasksSidePanel
@@ -3261,6 +3330,13 @@ export function App({
               setDeleteSession(null);
             });
           }}
+        />
+      )}
+      {renameDevice && (
+        <RenameDeviceDialog
+          client={client}
+          device={renameDevice}
+          close={() => setRenameDevice(null)}
         />
       )}
       {renameProject && (

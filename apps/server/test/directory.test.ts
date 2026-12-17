@@ -7,9 +7,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { WebSocket } from 'ws';
-import { PROTOCOL_VERSION, serverMessageSchema } from '@cc-desk-tunnel/protocol';
+import { PROTOCOL_HISTORY, PROTOCOL_VERSION, serverMessageSchema } from '@cc-desk-tunnel/protocol';
 import { createProxyServer } from '../src/server.ts';
 import { memoryDirectory } from '../src/shared-memory.ts';
+import { isNewer, serviceVersion } from '../src/updates.ts';
 
 async function directory(t: TestContext) {
   const dataDir = mkdtempSync(join(tmpdir(), 'ccdt-directory-'));
@@ -22,31 +23,58 @@ async function directory(t: TestContext) {
     rmSync(dataDir, { recursive: true, force: true });
   });
   const session = server.store.create(randomUUID(), 'one', 'D:\\work', device);
-  async function signIn(revision?: string, password = token) {
+  async function signIn(revision?: string, password = token, protocolVersion = PROTOCOL_VERSION) {
     const socket = new WebSocket(url, revision ? ['ccdt-directory.' + revision] : []);
     await once(socket, 'open');
     const reply = once(socket, 'message');
+    const closed = once(socket, 'close');
     socket.send(
       JSON.stringify({
         type: 'auth',
         token: password,
         deviceName: device.name,
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion,
       }),
     );
     socket.send(JSON.stringify({ type: 'device', id: device.id }));
     const [raw] = await reply;
-    socket.close();
-    await once(socket, 'close');
-    return serverMessageSchema.parse(JSON.parse(raw.toString()));
+    const message = serverMessageSchema.parse(JSON.parse(raw.toString()));
+    if (message.type === 'ready') socket.close();
+    const [code] = await closed;
+    return { message, code };
   }
   async function ready(revision?: string) {
-    const reply = await signIn(revision);
+    const { message: reply } = await signIn(revision);
     assert.equal(reply.type, 'ready');
     return reply;
   }
   return { ready, signIn, store: server.store, session, dataDir };
 }
+
+test('an old protocol cannot reuse a current directory or discover a release before authentication', async (t) => {
+  const f = await directory(t);
+  const full = await f.ready();
+  assert.ok(full.directoryId);
+  const previous = PROTOCOL_HISTORY['0.3.30'];
+  assert.equal(previous, 36);
+  const denied = await f.signIn(full.directoryId, randomUUID(), previous);
+  assert.equal(denied.code, 4001);
+  assert.equal(denied.message.type, 'connection.error');
+  assert.equal(denied.message.code, 'unauthorized');
+  assert.equal(denied.message.service, undefined);
+
+  const mismatch = await f.signIn(full.directoryId, undefined, previous);
+  assert.equal(mismatch.code, 4002);
+  assert.equal(mismatch.message.type, 'connection.error');
+  assert.equal(mismatch.message.code, 'version_mismatch');
+  assert.equal(mismatch.message.service, serviceVersion());
+  // The desktop upgrade connection picks the last release at or below this version.
+  const current = Object.entries(PROTOCOL_HISTORY).findLast(
+    ([release]) => !isNewer(release, full.version),
+  );
+  assert.equal(current?.[1], full.protocolVersion);
+  assert.equal((await f.ready(full.directoryId)).directoryUnchanged, true);
+});
 
 test('a reconnect may reuse only the authenticated, unchanged directory it identified', async (t) => {
   const f = await directory(t);
@@ -59,7 +87,7 @@ test('a reconnect may reuse only the authenticated, unchanged directory it ident
   assert.equal(again.directoryId, full.directoryId);
   assert.notEqual(again.connectionId, full.connectionId);
   assert.deepEqual([again.sessions, again.projects], [[], []]);
-  assert.equal((await f.signIn(full.directoryId, randomUUID())).type, 'connection.error');
+  assert.equal((await f.signIn(full.directoryId, randomUUID())).message.type, 'connection.error');
   assert.deepEqual((await f.ready()).sessions, full.sessions);
   assert.deepEqual((await f.ready(randomUUID())).projects, full.projects);
   f.store.rename(f.session.id, 'new title');
@@ -92,6 +120,43 @@ test('a project change from another database handle invalidates a held directory
   assert.equal(f.store.history(f.session.id, randomUUID()).session.title, 'external');
   f.store.mute(f.session.id, true);
   assert.equal(f.store.list()[0]?.title, 'external');
+});
+
+test('first device registration cannot hide a concurrent project change by a SQLite trigger', async (t) => {
+  const f = await directory(t);
+  f.store.database.exec(
+    "CREATE TRIGGER changed_on_registration AFTER INSERT ON device_names BEGIN UPDATE projects SET name = 'renamed'; END",
+  );
+  // ready captures the snapshot before the first device frame assigns a routing host.
+  const before = await f.ready();
+  assert.ok(before.directoryId);
+  assert.notEqual(before.projects[0]?.name, 'renamed');
+  const after = await f.ready(before.directoryId);
+  assert.equal(after.directoryUnchanged, undefined);
+  assert.notEqual(after.directoryId, before.directoryId);
+  assert.equal(after.projects[0]?.name, 'renamed');
+  assert.equal((await f.ready(after.directoryId)).directoryUnchanged, true);
+});
+
+test('external device renames invalidate both the directory and the displayed name cache', async (t) => {
+  const f = await directory(t);
+  const prior = await f.ready();
+  const id = f.session.device!.id;
+  const host = f.store.deviceNames().get(id)?.host;
+  assert.ok(host);
+  const other = new DatabaseSync(join(f.dataDir, 'sessions.sqlite'));
+  try {
+    other.prepare('UPDATE device_names SET alias = ? WHERE device_id = ?').run('Office', id);
+  } finally {
+    other.close();
+  }
+  const fresh = await f.ready(prior.directoryId);
+  assert.notEqual(fresh.directoryId, prior.directoryId);
+  assert.equal(fresh.sessions[0]?.device?.name, 'Office');
+  assert.equal(fresh.projects[0]?.device.name, 'Office');
+  assert.equal(fresh.projects[0]?.device.hostname, 'desktop');
+  assert.equal(f.store.deviceNames().get(id)?.host, host);
+  assert.equal((await f.ready(fresh.directoryId)).directoryUnchanged, true);
 });
 
 test('a reconnect sees queue counts and pauses but no queued message bodies in the directory', async (t) => {

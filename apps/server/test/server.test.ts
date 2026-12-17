@@ -1173,19 +1173,21 @@ test('history is identical with negotiated compression and without compression',
   const f = await fixture(t);
   const owner = await f.connect();
   const sessionId = await f.create(owner);
+  const rename = await owner.request({ type: 'device.rename', deviceId: device.id, name: '书房' });
+  assert.ok(rename.type === 'response' && rename.ok);
   f.server.store.append(sessionId, randomUUID(), {
     type: 'text.delta',
     messageId: randomUUID(),
     text: '中文历史🙂\n'.repeat(10000),
   });
   const expected = f.server.store.snapshot(sessionId).events;
-  for (const compression of [true, false]) {
+  async function read(compression: boolean, command: object) {
     const client = new Client(f.url, undefined, device, compression);
     f.clients.push(client);
     await client.open();
     assert.equal(client.socket.extensions, compression ? 'permessage-deflate' : '');
     const requestId = randomUUID();
-    client.send({ type: 'session.subscribe', sessionId, requestId });
+    client.send({ ...command, sessionId, requestId });
     const parts: string[] = [];
     for (;;) {
       const part = await client.wait((message) => message.type === 'session.history.part');
@@ -1205,7 +1207,16 @@ test('history is identical with negotiated compression and without compression',
     assert.ok(response.type === 'response' && response.ok);
     const snapshot = serverMessageSchema.parse(JSON.parse(parts.join(''))[0]);
     assert.ok(snapshot.type === 'session.snapshot');
+    assert.deepEqual(snapshot.session.device, { ...device, name: '书房', hostname: device.name });
     assert.deepEqual(snapshot.events, expected);
+  }
+  // Both history paths must apply the device name before the snapshot is split.
+  for (const compression of [true, false]) {
+    await read(compression, { type: 'session.subscribe' });
+    await read(compression, {
+      type: 'session.history',
+      beforeSequence: expected.at(-1)!.sequence + 1,
+    });
   }
 });
 
@@ -2142,6 +2153,171 @@ test('the service’s identity is kept with its data and told to every window, a
   one.send({ type: 'identity.update', requestId: randomUUID(), identity: null });
   await told(late, null);
   assert.equal(existsSync(join(f.directory, 'identity.json')), false);
+});
+
+test('a computer the user names is called so in every window, its own name beside, and keeps its host name for sessions', async (t) => {
+  const f = await fixture(t);
+  const ok = (message: ServerMessage) => message.type === 'response' && message.ok;
+  const laptop = { id: randomUUID(), name: 'LAPTOP-7Q2' };
+  const desk = await f.connect();
+  let away = await f.connect(laptop);
+  assert.ok(ok(await away.request({ type: 'project.add', path: 'E:\\work' })));
+  const listed = async (
+    client: Client,
+    check: (entry: Extract<ServerMessage, { type: 'devices' }>['devices'][number]) => boolean,
+  ) => {
+    const message = await client.wait(
+      (item) =>
+        item.type === 'devices' &&
+        item.devices.some((entry) => entry.id === laptop.id && check(entry)),
+    );
+    assert.ok(message.type === 'devices');
+    return message.devices.find((entry) => entry.id === laptop.id)!;
+  };
+  const { host } = await listed(desk, (entry) => !entry.hostname);
+  assert.equal(host, 'device-laptop-7q2');
+  // Named from the desk: every window calls it so, with its own name beside; the records keep the computer's.
+  assert.ok(
+    ok(await desk.request({ type: 'device.rename', deviceId: laptop.id, name: ' 书房笔记本 ' })),
+  );
+  await listed(
+    away,
+    (entry) =>
+      entry.name === '书房笔记本' && entry.hostname === 'LAPTOP-7Q2' && entry.host === host,
+  );
+  await desk.wait(
+    (item) =>
+      item.type === 'projects' &&
+      item.projects[0]?.device.name === '书房笔记本' &&
+      item.projects[0].device.hostname === 'LAPTOP-7Q2',
+  );
+  assert.equal(f.server.store.projects()[0].device.name, 'LAPTOP-7Q2');
+  // No two computers share a name, and the service's own is named by its identity instead.
+  const taken = await away.request({
+    type: 'device.rename',
+    deviceId: laptop.id,
+    name: device.name,
+  });
+  assert.ok(taken.type === 'response' && !taken.ok && taken.code === 'name_taken');
+  const watcher = new Client(f.url);
+  f.clients.push(watcher);
+  const ready = await watcher.open();
+  assert.ok(ready.type === 'ready');
+  const server = await desk.request({
+    type: 'device.rename',
+    deviceId: ready.serverDeviceId,
+    name: '云',
+  });
+  assert.ok(server.type === 'response' && !server.ok);
+  // It signs in under another host name: still called so, the new one beside, the same host name for sessions.
+  away.send({ type: 'leave' });
+  away.socket.terminate();
+  away = await f.connect({ ...laptop, name: 'LAPTOP-NEW' });
+  await listed(
+    desk,
+    (entry) =>
+      entry.name === '书房笔记本' && entry.hostname === 'LAPTOP-NEW' && entry.host === host,
+  );
+  // An empty name gives it back its host name, and a window that signs in is told so.
+  assert.ok(ok(await desk.request({ type: 'device.rename', deviceId: laptop.id, name: '' })));
+  await listed(away, (entry) => entry.name === 'LAPTOP-NEW' && !entry.hostname);
+  const late = new Client(f.url);
+  f.clients.push(late);
+  const again = await late.open();
+  assert.ok(again.type === 'ready');
+  assert.deepEqual(
+    again.projects.map(({ device }) => [device.name, device.hostname]),
+    [['LAPTOP-NEW', undefined]],
+  );
+});
+
+test('a device rename encodes one update for every window and names new connections, usage and snapshots', async (t) => {
+  const f = await fixture(t);
+  const owner = await f.connect();
+  const sessionId = await f.create(owner);
+  const observer = await f.connect({ id: randomUUID(), name: 'observer' });
+  const display = { ...device, name: '书房', hostname: device.name };
+  // Waiting for the second sign-in also isolates the encoding counts from the initial directory.
+  await owner.wait((item) => item.type === 'devices' && item.devices.length === 2);
+  owner.messages.length = 0;
+  const encoded = t.mock.method(JSON, 'stringify');
+  const renamed = await owner.request({ type: 'device.rename', deviceId: device.id, name: '书房' });
+  encoded.mock.restore();
+  assert.ok(renamed.type === 'response' && renamed.ok);
+  for (const type of ['session.updated', 'projects', 'devices']) {
+    const frames = encoded.mock.calls.filter(({ arguments: [value] }) => value?.type === type);
+    assert.equal(frames.length, 1, type);
+  }
+  for (const client of [owner, observer]) {
+    const update = await client.wait((item) => item.type === 'session.updated');
+    assert.ok(update.type === 'session.updated');
+    assert.deepEqual(update.session.device, display);
+    const projects = await client.wait((item) => item.type === 'projects');
+    assert.ok(projects.type === 'projects');
+    assert.deepEqual(projects.projects[0].device, display);
+  }
+  assert.deepEqual(f.server.store.get(sessionId).session.device, device);
+  assert.deepEqual(f.server.store.projects()[0].device, device);
+  const late = new Client(f.url);
+  f.clients.push(late);
+  const ready = await late.open();
+  assert.ok(ready.type === 'ready');
+  assert.deepEqual(ready.sessions[0].device, display);
+  assert.deepEqual(ready.projects[0].device, display);
+  await late.request({ type: 'session.subscribe', sessionId });
+  const snapshot = await late.wait((item) => item.type === 'session.snapshot');
+  assert.ok(snapshot.type === 'session.snapshot');
+  assert.deepEqual(snapshot.session.device, display);
+  f.server.store.database
+    .prepare(
+      `INSERT INTO api_requests (at, session_id, model, device_id, input_tokens, output_tokens,
+        cache_read_tokens, cache_creation_tokens, cost_usd, duration_ms)
+       VALUES (?, ?, 'test', ?, 1, 1, 0, 0, 0, 1)`,
+    )
+    .run(Date.now(), sessionId, device.id);
+  await late.request({ type: 'usage.query' });
+  const page = await late.wait((item) => item.type === 'usage.page');
+  assert.ok(page.type === 'usage.page');
+  assert.equal(page.byDevice[0].deviceName, display.name);
+});
+
+test('a hostname change under an alias refreshes every affected record once and preserves project order', async (t) => {
+  const f = await fixture(t);
+  const owner = await f.connect();
+  const sessionId = await f.create(owner);
+  const path = 'D:\\second';
+  await owner.request({ type: 'project.add', path });
+  await owner.request({ type: 'device.rename', deviceId: device.id, name: '书房' });
+  const observer = await f.connect({ id: randomUUID(), name: 'observer' });
+  const order = { type: 'project.order', deviceId: device.id, paths: [path] };
+  const ordered = await observer.request(order);
+  assert.ok(ordered.type === 'response' && ordered.ok);
+  const projects = await observer.wait((item) => item.type === 'projects');
+  assert.ok(projects.type === 'projects');
+  assert.equal(projects.projects[0].path, path);
+  assert.equal(projects.projects[0].device.name, '书房');
+  observer.messages.length = 0;
+  const next = { ...device, name: 'new-host' };
+  const display = { ...device, name: '书房', hostname: next.name };
+  await f.connect(next);
+  // The response to the same order comes after the identity broadcasts. It must not repeat them.
+  await observer.wait(
+    (item) => item.type === 'devices' && item.devices.some((d) => d.hostname === next.name),
+  );
+  await observer.request(order);
+  const updates = observer.messages.filter((item) => item.type === 'session.updated');
+  assert.deepEqual(
+    updates.map((item) => [item.session.id, item.session.device]),
+    [[sessionId, display]],
+  );
+  const lists = observer.messages.filter((item) => item.type === 'projects');
+  assert.equal(lists.length, 1);
+  assert.equal(lists[0].projects[0].path, path);
+  assert.deepEqual(
+    lists[0].projects.map((project) => project.device),
+    [display, display],
+  );
+  assert.deepEqual(f.server.store.get(sessionId).session.device, next);
 });
 
 test('every window is told how many messages wait in a session’s queue and whether it is paused', async (t) => {

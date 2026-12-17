@@ -227,6 +227,13 @@ test('browser directory reuse still requires a live login and reflects subsequen
   assert.ok(directoryId);
   first.client.socket.close();
   await once(first.client.socket, 'close');
+  const stale = new Client(f.url, { cookie: signed.cookie, directoryId });
+  f.clients.push(stale);
+  await once(stale.socket, 'open');
+  const refused = once(stale.socket, 'close');
+  stale.send({ type: 'web.auth', protocolVersion: 36 });
+  assert.equal((await refused)[0], 4001);
+  assert.deepEqual(stale.messages, []);
   // Identity is independent of the directory. It must still be fresh on a cache hit.
   const identity = { name: 'work', color: 'green', mark: '🌿' };
   assert.ok((await desktop.request({ type: 'identity.update', identity })).ok);
@@ -377,6 +384,8 @@ test('browser controls an existing device session but cannot claim a device or i
     { type: 'session.fork', sessionId: created.sessionId, title: 'forbidden' },
     { type: 'session.move', sessionId: created.sessionId, projectPath: '/tmp' },
     { type: 'project.move', from: 'C:\\project', to: 'C:\\other' },
+    { type: 'project.order', paths: ['C:\\project'] },
+    { type: 'device.rename', deviceId: randomUUID(), name: 'forbidden' },
     { type: 'account.logout' },
     { type: 'account.token', token: 'test-only-token' },
     { type: 'account.apiKey', key: 'test-only-key' },

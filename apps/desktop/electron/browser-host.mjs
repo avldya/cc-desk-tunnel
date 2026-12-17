@@ -16,6 +16,8 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
+import { isIP } from 'node:net';
 import path from 'node:path';
 
 const START = '';
@@ -27,6 +29,40 @@ const STAGE_SIZE = { width: 1280, height: 800 };
 const WARM_MS = 20_000;
 // How long the user's close of a tab waits for its page to answer whether it may be left.
 const CLOSE_WAIT_MS = 2_000;
+// The certificate errors a browser lets the user go on past, as Chrome does (content/browser/ssl/ssl_manager.cc):
+// not a certificate revoked, malformed or otherwise invalid, nor any error on a site to be reached securely only
+// (HSTS, `strictTransport`).
+const PASSABLE = new Set([
+  'net::ERR_CERT_COMMON_NAME_INVALID',
+  'net::ERR_CERT_DATE_INVALID',
+  'net::ERR_CERT_AUTHORITY_INVALID',
+  'net::ERR_CERT_WEAK_SIGNATURE_ALGORITHM',
+  'net::ERR_CERT_WEAK_KEY',
+  'net::ERR_CERT_NAME_CONSTRAINT_VIOLATION',
+  'net::ERR_CERT_VALIDITY_TOO_LONG',
+  'net::ERR_CERTIFICATE_TRANSPARENCY_REQUIRED',
+  'net::ERR_CERT_SYMANTEC_LEGACY',
+]);
+// How many hosts' certificates are kept for the page's information.
+const CERTIFICATE_LIMIT = 200;
+// This computer itself: a browser does not call a plain page of it unsafe.
+const isLoopback = (host) =>
+  host === 'localhost' || host.endsWith('.localhost') || /^127\./.test(host) || host === '[::1]';
+
+// What a certificate says of itself, as a browser's information on a page shows it.
+export function certificateFacts(pem) {
+  const certificate = new X509Certificate(pem);
+  const field = (text, name) => new RegExp(`^${name}=(.*)$`, 'm').exec(text)?.[1];
+  return {
+    subject: field(certificate.subject, 'CN') ?? field(certificate.subject, 'O') ?? '',
+    organization: field(certificate.subject, 'O') ?? null,
+    issuer: field(certificate.issuer, 'CN') ?? field(certificate.issuer, 'O') ?? '',
+    issuerOrganization: field(certificate.issuer, 'O') ?? null,
+    validFrom: new Date(certificate.validFrom).toISOString(),
+    validTo: new Date(certificate.validTo).toISOString(),
+    fingerprint: certificate.fingerprint256,
+  };
+}
 
 export const searchEngines = {
   bing: 'https://www.bing.com/search?q=%s',
@@ -108,7 +144,8 @@ export function createBrowserHost({
   log = () => {},
   words = (key) => key,
 }) {
-  const { WebContentsView, BaseWindow, session, Menu, clipboard, shell, app, dialog } = electron;
+  const { WebContentsView, BaseWindow, session, Menu, clipboard, shell, app, dialog, net } =
+    electron;
   const store = { tabs: [], active: null, history: [], settings: {}, ...readJson(storeFile, {}) };
   // What the user has set for the browser, with what holds until they do. `agentDownloads` and `agentUploads`:
   // whether Claude may bring files down from a page or hand this computer's files to one (`ask`, `allow`,
@@ -147,8 +184,78 @@ export function createBrowserHost({
   let stateTimer = null;
   let watched = null;
   const downloads = [];
+  // The certificates the user went on past (`proceed`), each for its site, until the program quits or the user
+  // turns the warnings on again (`warnAgain`): the same site showing another certificate is refused again.
+  const passed = new Set();
+  const passedSite = (site) => [...passed].some((key) => key.startsWith(`${site} `));
+  // The certificate each host showed last, as the browser checked it, for the page's information.
+  const certificates = new Map();
 
   const browserSession = session.fromPartition(partition);
+  // Chromium checks each certificate as it does in Chrome (-3: its own verdict); it is only kept here, to be shown.
+  browserSession.setCertificateVerifyProc?.((request, callback) => {
+    certificates.delete(request.hostname);
+    certificates.set(request.hostname, {
+      pem: request.certificate?.data,
+      result: request.verificationResult,
+    });
+    if (certificates.size > CERTIFICATE_LIMIT)
+      certificates.delete(certificates.keys().next().value);
+    callback(-3);
+  });
+  // Whether the browser holds a host to be reached securely only (HSTS: the list built into it, or the site's own
+  // word on an earlier visit), on which a browser lets no certificate error be gone past. Asked of the browser
+  // itself: it turns a plain address of such a host into a secure one before anything goes out. One that is not
+  // such a host goes out as a plain request, without the user's sign-ins, and is let go at its first answer.
+  function strictTransport(site) {
+    let host;
+    try {
+      host = new URL(site).hostname;
+    } catch {
+      return Promise.resolve(false);
+    }
+    if (!net?.request || isIP(host.replace(/^\[|\]$/g, ''))) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let request;
+      const done = (strict) => {
+        clearTimeout(timer);
+        try {
+          request?.abort();
+        } catch {
+          // Over already.
+        }
+        resolve(strict);
+      };
+      const timer = setTimeout(() => done(false), 3000);
+      try {
+        request = net.request({
+          url: `http://${host}/`,
+          redirect: 'manual',
+          session: browserSession,
+          useSessionCookies: false,
+        });
+        request.on('redirect', (_status, _method, _url, headers) =>
+          done(/hsts/i.test(String(headers?.['non-authoritative-reason'] ?? ''))),
+        );
+        request.on('response', () => done(false));
+        request.on('error', () => done(false));
+        request.end();
+      } catch {
+        done(false);
+      }
+    });
+  }
+  // How safe the connection of the tab's page is, as a browser's address bar says: `secure`, `plain` (not
+  // encrypted), `refused` (warned of for its certificate), `passed` (its certificate is not trusted, and the user
+  // went on all the same), or nothing to say.
+  function securityOf(tab) {
+    if (tab.certificate) return 'refused';
+    if (tab.error) return null;
+    const site = siteOf(tab.url);
+    if (tab.url.startsWith('https:')) return passedSite(site) ? 'passed' : 'secure';
+    if (tab.url.startsWith('http:')) return isLoopback(new URL(tab.url).hostname) ? null : 'plain';
+    return null;
+  }
   // A site asks for the camera, the microphone, the place, notifications: none is given yet. The clipboard a page
   // writes to on a click and the pointer lock of a game are a browser's ordinary manners.
   const granted = (permission) =>
@@ -267,6 +374,15 @@ export function createBrowserHost({
       canGoForward: tab.canGoForward,
       error: tab.error,
       crashed: tab.crashed,
+      // The page was refused for a certificate the browser does not trust: the error, and whether the user may go
+      // on past it (null while that is being found out), or why not (`strict`: the site is to be reached securely
+      // only; `invalid`: an error no browser lets be gone past).
+      certificate: tab.certificate && {
+        error: tab.certificate.error,
+        passable: tab.certificate.passable,
+        why: tab.certificate.why,
+      },
+      security: securityOf(tab),
       zoom: tab.zoom,
       found: tab.found,
       // Where the link under the pointer goes.
@@ -275,7 +391,6 @@ export function createBrowserHost({
       busy: tab.busy > 0,
       // Claude has used the tab (browser-agent.mjs says when): it is shown among Claude's.
       claude: tab.claude,
-      secure: tab.url.startsWith('https:'),
     };
   }
   function state() {
@@ -422,23 +537,31 @@ export function createBrowserHost({
       if (watched === window) watched = null;
     });
   }
+  // Chromium tells of a page's pictures only when they differ from the page before's: one site may go to
+  // another with the same picture (the consoles of a cloud, all on one CDN), and nothing is told. So the picture
+  // a tab has stays until it is told of others, and is taken away only when those cannot be had.
   async function loadFavicon(tab, urls) {
     const url = urls.find((item) => /^https?:|^data:image\//.test(item));
-    if (!url) return;
-    if (url.startsWith('data:')) {
-      if (url.length <= FAVICON_LIMIT * 1.4) tab.favicon = url;
-      return changed();
-    }
+    // A picture that comes once the tab has gone to another site is that of the page left.
+    const site = siteOf(tab.url);
+    const shown = (favicon) => {
+      if (siteOf(tab.url) !== site) return;
+      tab.favicon = favicon;
+      changed();
+      save();
+    };
+    if (!url) return shown(null);
+    if (url.startsWith('data:')) return shown(url.length <= FAVICON_LIMIT * 1.4 ? url : null);
     try {
       const response = await browserSession.fetch(url, { signal: AbortSignal.timeout(8000) });
       const type = response.headers.get('content-type')?.split(';')[0] ?? '';
       const bytes = Buffer.from(await response.arrayBuffer());
-      if (!response.ok || !type.startsWith('image/') || bytes.length > FAVICON_LIMIT) return;
-      tab.favicon = `data:${type};base64,${bytes.toString('base64')}`;
-      changed();
-      save();
+      if (!response.ok || !type.startsWith('image/') || bytes.length > FAVICON_LIMIT)
+        return shown(null);
+      shown(`data:${type};base64,${bytes.toString('base64')}`);
     } catch {
       /* A page without a picture of its own shows the globe. */
+      shown(null);
     }
   }
 
@@ -523,6 +646,7 @@ export function createBrowserHost({
     contents.on('did-start-navigation', (_event, url, inPlace, mainFrame) => {
       if (!mainFrame || inPlace) return;
       tab.error = null;
+      tab.certificate = null;
       tab.crashed = false;
       tab.found = null;
       tab.finding = null;
@@ -531,7 +655,6 @@ export function createBrowserHost({
     const navigated = (_event, url) => {
       // The empty page an empty tab is given so that it has a page at all (see `realize`).
       if (url === 'about:blank' && !tab.url) return;
-      if (tab.url !== url) tab.favicon = siteOf(tab.url) === siteOf(url) ? tab.favicon : null;
       tab.url = url;
       tab.title = contents.getTitle() || url;
       // Going back from the first page of a tab that began empty does not lead to the empty page.
@@ -549,6 +672,33 @@ export function createBrowserHost({
     contents.on('did-navigate', navigated);
     contents.on('did-navigate-in-page', (event, url, mainFrame) => {
       if (mainFrame) navigated(event, url);
+    });
+    // Comes before `did-fail-load`: the page's own certificate is kept so that the error page can offer to go on,
+    // where a browser would.
+    contents.on('certificate-error', (event, url, error, certificate, callback, mainFrame) => {
+      const site = siteOf(url);
+      const key = `${site} ${certificate.fingerprint}`;
+      if (passed.has(key)) {
+        event.preventDefault();
+        return callback(true);
+      }
+      callback(false);
+      if (!mainFrame) return;
+      const passable = PASSABLE.has(error);
+      tab.certificate = {
+        key,
+        error,
+        passable: passable ? null : false,
+        why: passable ? null : 'invalid',
+      };
+      for (const listener of tabListeners) listener({ type: 'certificate', tab, error });
+      if (passable)
+        void strictTransport(site).then((strict) => {
+          if (tab.certificate?.key !== key) return;
+          tab.certificate.passable = !strict;
+          tab.certificate.why = strict ? 'strict' : null;
+          changed();
+        });
     });
     contents.on('did-fail-load', (_event, code, description, url, mainFrame) => {
       // -3 is a load given up for another, as a click on a second link while the first loads.
@@ -891,6 +1041,39 @@ export function createBrowserHost({
     if (tab.error || tab.crashed || !tab.view) return load(tab);
     tab.view.webContents.reload();
   }
+  // The user's choice alone: Claude's tools have no way to it. Only where a browser would let them.
+  function proceed(id) {
+    const tab = find(id);
+    if (!tab?.certificate?.passable) return;
+    passed.add(tab.certificate.key);
+    load(tab);
+  }
+  // The warnings of the tab's site are on again: its certificate is refused as at first. The connections already
+  // made to it went past the warning, and are closed, so that the next is checked afresh.
+  async function warnAgain(id) {
+    const tab = find(id);
+    if (!tab) return;
+    const site = siteOf(tab.url);
+    for (const key of [...passed]) if (key.startsWith(`${site} `)) passed.delete(key);
+    await browserSession.closeAllConnections?.().catch?.(() => {});
+    changed();
+    reload(id);
+  }
+  // The certificate of the tab's page, as the information on a page shows it, and whether the browser trusted it.
+  function certificateOf(id) {
+    const tab = find(id);
+    if (!tab?.url.startsWith('https:')) return null;
+    const known = certificates.get(new URL(tab.url).hostname);
+    if (!known?.pem) return null;
+    try {
+      return {
+        ...certificateFacts(known.pem),
+        trusted: known.result === 'net::OK',
+      };
+    } catch {
+      return null;
+    }
+  }
   function stop(id) {
     contentsOf(id)?.stop();
   }
@@ -1087,6 +1270,9 @@ export function createBrowserHost({
     back,
     forward,
     reload,
+    proceed,
+    warnAgain,
+    certificateOf,
     stop,
     zoom,
     findInPage,
