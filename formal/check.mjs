@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +39,12 @@ try {
     baseline.stdout + baseline.stderr,
   );
   console.log('PluginQueue baseline: confirmed WaitersReachable counterexample.');
+  if (process.argv[3])
+    writeFileSync(
+      join(process.argv[3], 'PluginQueue.txt'),
+      baseline.stdout.slice(baseline.stdout.indexOf('Error: ')).replaceAll(scratch, '<work>'),
+      { flag: 'wx' },
+    );
   for (const file of readdirSync(directory)
     .filter((name) => name.endsWith('.cfg'))
     .sort()) {
