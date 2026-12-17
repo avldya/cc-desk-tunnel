@@ -23,7 +23,7 @@ import type { ConnectedDevice } from './client.ts';
 import { deviceName } from './device.ts';
 import NoticeBell from './NoticeBell.tsx';
 import type { Notifications } from './notifications.ts';
-import { ago, pathKey, projectName } from './paths.ts';
+import { ago, droppedProjectOrder, pathKey, projectName } from './paths.ts';
 import { setPrefs, setQuietDevice, toggled, usePrefs } from './prefs.ts';
 import { IconButton } from './ui.tsx';
 import { terminalState } from './RunStatus.tsx';
@@ -224,14 +224,9 @@ export default function Sidebar({
   const [dropAt, setDropAt] = useState<{ key: string; after: boolean }>();
   const pinnedProject = (key: string) => prefs.pinnedProjects.includes(key);
   function dropProject(target: string, after: boolean) {
-    if (!dragged) return;
-    const order = groups.filter((group) => group.key !== dragged);
-    order.splice(
-      order.findIndex((group) => group.key === target) + (after ? 1 : 0),
-      0,
-      groups.find((group) => group.key === dragged)!,
-    );
-    orderProjects?.(order.map((group) => group.project.path));
+    if (!dragged || !orderProjects || search.trim()) return;
+    const order = droppedProjectOrder(groups, dragged, target, after, prefs.pinnedProjects);
+    if (order) orderProjects(order);
   }
 
   // A card beside the row tells what the short line cannot: the whole title, the project and the time.
@@ -489,7 +484,9 @@ export default function Sidebar({
               }}
               onDrop={(event) => {
                 event.preventDefault();
-                if (dropAt) dropProject(dropAt.key, dropAt.after);
+                if (dropAt?.key === key) dropProject(key, dropAt.after);
+                setDropAt(undefined);
+                setDragged(undefined);
               }}
             >
               <h2

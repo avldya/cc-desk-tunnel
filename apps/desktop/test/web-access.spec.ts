@@ -186,6 +186,7 @@ test('production browser logs in with TOTP, sends no desktop identity, and expos
   await page.getByRole('button', { name: '设置与账号', exact: true }).click();
   await expect(page.getByRole('menuitem', { name: /^账号/ })).toHaveCount(0);
   await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+  await expect(page.getByRole('button', { name: '设备名称', exact: true })).toHaveCount(0);
   await page
     .getByRole('navigation', { name: '设置分类' })
     .getByRole('button', { name: '浏览器访问', exact: true })

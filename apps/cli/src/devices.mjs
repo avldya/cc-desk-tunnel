@@ -40,7 +40,9 @@ export function computersNamed(computers, word) {
     [computer.name, computer.hostname, computer.host].some((name) => name?.toLowerCase() === text),
   );
   if (exact.length) return exact;
-  return text.length >= 4 ? computers.filter((computer) => computer.id.startsWith(text)) : [];
+  return text.length >= 4
+    ? computers.filter((computer) => computer.id.toLowerCase().startsWith(text))
+    : [];
 }
 
 function listText(computers, tty) {

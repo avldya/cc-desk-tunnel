@@ -122,12 +122,13 @@ test('ccdt devices: lists the computers, names one by any of its names, and give
 test('a computer is named by its name, its host name, the host name Claude reaches it by, or the start of its ID', () => {
   const computers = [
     { id: 'a1b2c3d4-0000', name: '书房', hostname: 'LAPTOP-7Q2', host: 'device-laptop-7q2' },
-    { id: 'a1ffffff-0000', name: 'DESK', host: 'device-desk' },
+    { id: 'A1FFFFFF-0000', name: 'DESK', host: 'device-desk' },
   ];
   const named = (word) => computersNamed(computers, word).map((computer) => computer.id);
   assert.deepEqual(named('书房'), ['a1b2c3d4-0000']);
   assert.deepEqual(named('laptop-7q2'), ['a1b2c3d4-0000']);
-  assert.deepEqual(named('DEVICE-DESK'), ['a1ffffff-0000']);
+  assert.deepEqual(named('DEVICE-DESK'), ['A1FFFFFF-0000']);
+  assert.deepEqual(named('a1Ff'), ['A1FFFFFF-0000']);
   assert.deepEqual(named('a1b2'), ['a1b2c3d4-0000']);
   assert.deepEqual(named('a1'), []);
 });

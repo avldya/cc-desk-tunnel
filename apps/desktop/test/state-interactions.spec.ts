@@ -150,6 +150,57 @@ test('a file chosen in the list supersedes a link still waiting for its path', a
   await expect(page.locator('.file-tab')).toHaveCount(1);
 });
 
+test('a missing link on another computer still opens its folder and reports the error', async ({
+  page,
+}) => {
+  await mountFilePanel(page);
+  await page.evaluate(() => {
+    window.desktop!.files.stat = async () => {
+      throw new Error('File vanished');
+    };
+    window.desktop!.files.list = async (id) => [
+      { name: id + '.txt', kind: 'file', size: 8, mtime: 0 },
+    ];
+    (window as unknown as { switchFileDevice: () => void }).switchFileDevice();
+  });
+  await expect(page.locator('.file-places [aria-selected="true"]')).toHaveText('There');
+  await expect(page.locator('.file-list tbody')).toContainText('device.txt');
+  await expect(page.locator('.file-panel')).toContainText('File vanished');
+});
+
+test('a pending typed path cannot replace newer edits and the accepted listing is read once', async ({
+  page,
+}) => {
+  await mountFilePanel(page);
+  await page.evaluate(() => {
+    let reads = 0;
+    window.desktop!.files.stat = async () => ({ kind: 'directory', size: 0, mtime: 0 });
+    window.desktop!.files.list = async (_id, path) => {
+      if (path === '/old')
+        return new Promise((resolve) =>
+          Object.assign(window, { finishOldPath: () => resolve([]) }),
+        );
+      document.body.dataset.listReads = String(++reads);
+      return [{ name: 'current.txt', kind: 'file', size: 8, mtime: 0 }];
+    };
+  });
+  await page.locator('.file-path-open').click();
+  const box = page.locator('.file-path-input');
+  await box.fill('/old');
+  await box.press('Enter');
+  await page.waitForFunction(() => 'finishOldPath' in window);
+  await box.fill('/new');
+  await page.evaluate(async () => {
+    (window as unknown as { finishOldPath: () => void }).finishOldPath();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+  await expect(box).toHaveValue('/new');
+  await box.press('Enter');
+  await expect(page.locator('.file-crumb-list .current')).toHaveText('new');
+  await expect(page.locator('.file-list tbody')).toContainText('current.txt');
+  await expect(page.locator('body')).toHaveAttribute('data-list-reads', '1');
+});
+
 test('an older directory refresh cannot replace a newer listing in the same place', async ({
   page,
 }) => {

@@ -538,8 +538,8 @@ export function App({
     endLine?: number;
     at: number;
   } | null>(null);
-  // When the help last asked for a path to be typed in the file panel's bar.
-  const [filesTypeAt, setFilesTypeAt] = useState(0);
+  // Help can open the path box before the file panel is mounted.
+  const [typePath, setTypePath] = useState(false);
   // Which computer a host a reply writes before a path is, for the selected session.
   const hosts = useMemo(
     () => hostTargets(state.devices, state.device?.id, selected?.device?.id),
@@ -1287,10 +1287,7 @@ export function App({
     else if (target.doing === 'newSession') void newSession();
     else if (target.doing === 'files' || target.doing === 'filesPath') {
       setBgViewOpen(false);
-      if (target.doing === 'filesPath') {
-        setWebViewOpen(false);
-        setFilesTypeAt(Date.now());
-      }
+      setTypePath(target.doing === 'filesPath');
       if (!prefs.filePanel.open) toggleFiles();
       setWebViewOpen(false);
     } else if (target.doing === 'bg') {
@@ -1353,7 +1350,7 @@ export function App({
     if (!host.schedules && page === 'schedules') return;
     if (
       (!host.nativeSettings &&
-        ['connection', 'context', 'claude', 'instructions'].includes(section)) ||
+        ['connection', 'identity', 'context', 'claude', 'instructions'].includes(section)) ||
       (section === 'connection' && !window.desktop)
     )
       section = 'general';
@@ -1736,12 +1733,16 @@ export function App({
   function deviceMenu(device: { id: string; name: string; hostname?: string }): MenuItem[] {
     const quiet = prefs.notify.quietDevices.includes(device.id);
     return [
-      {
-        label: t('settings:devices.rename'),
-        icon: <Pencil />,
-        disabled: !connected,
-        run: () => setRenameDevice(device),
-      },
+      ...(browser || device.id === state.serverDeviceId
+        ? []
+        : [
+            {
+              label: t('settings:devices.rename'),
+              icon: <Pencil />,
+              disabled: !connected,
+              run: () => setRenameDevice(device),
+            },
+          ]),
       {
         label: quiet ? t('nav:unquietThisDevice') : t('nav:quietThisDevice'),
         icon: quiet ? <Bell /> : <BellOff />,
@@ -2546,12 +2547,16 @@ export function App({
           },
         ]
       : []),
-    {
-      label: t('nav:identity.edit'),
-      icon: <Tag />,
-      separated: !window.desktop && !!state.identity,
-      run: () => open('settings', 'identity'),
-    },
+    ...(browser
+      ? []
+      : [
+          {
+            label: t('nav:identity.edit'),
+            icon: <Tag />,
+            separated: !window.desktop && !!state.identity,
+            run: () => open('settings', 'identity'),
+          },
+        ]),
   ];
   const openMenu =
     !menu || (menu.kind === 'session' && !menuSession) || (menu.kind === 'project' && !menuProject)
@@ -2793,7 +2798,7 @@ export function App({
             createInProject={(path) => {
               void createInProject(path);
             }}
-            orderProjects={orderProjects}
+            orderProjects={connected && !browser ? orderProjects : undefined}
             hereId={state.device?.id}
             createElsewhere={(deviceId, path) => {
               void createElsewhere(deviceId, path);
@@ -3212,7 +3217,7 @@ export function App({
                     request: bgRequest,
                   }}
                   web={web ? { open: () => setWebViewOpen(true) } : undefined}
-                  typeAt={filesTypeAt}
+                  typePath={typePath ? () => setTypePath(false) : undefined}
                 />
               ) : (
                 <BgTasksSidePanel

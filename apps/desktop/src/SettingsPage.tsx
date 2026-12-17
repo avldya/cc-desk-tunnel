@@ -1227,7 +1227,7 @@ export default function SettingsPage({
         (item.id !== 'browser' || (hasBrowser() && !back)) &&
         (item.id !== 'install' ||
           (browser && /Android.*Mobile|iPhone|iPod/i.test(navigator.userAgent))) &&
-        (!browser || !['context', 'claude', 'instructions'].includes(item.id)) &&
+        (!browser || !['identity', 'context', 'claude', 'instructions'].includes(item.id)) &&
         (item.id !== 'account' || native || !browser) &&
         (item.id !== 'context' || native) &&
         (item.id !== 'shell' || (native && !browser && !!here && platformOf(here) === 'win32')) &&
@@ -1314,7 +1314,7 @@ export default function SettingsPage({
                 intro={t('settings:simulation.instructions')}
               />
             )
-          ) : section === 'identity' ? (
+          ) : section === 'identity' && !browser ? (
             <Page title={sectionName(t, 'identity')} intro={t('settings:scope.everyDevice')}>
               <SettingsHeading help="background#identity">
                 {t('settings:identity.heading')}

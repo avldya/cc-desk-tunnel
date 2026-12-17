@@ -249,7 +249,7 @@ export default function FilePanel({
   sessionFolders,
   bg,
   web,
-  typeAt,
+  typePath,
 }: {
   places: FilePlace[];
   start: (place: FilePlace) => string | null;
@@ -276,8 +276,8 @@ export default function FilePanel({
   };
   // The built-in browser, which takes the panel's place: the way to it, marked while Claude is at work there.
   web?: { open: () => void };
-  // A time the help asked for the path to be typed in: the bar becomes a box once for each.
-  typeAt?: number;
+  // Acknowledge the help request once the path box can open.
+  typePath?: () => void;
 }) {
   const t = useT();
   const [placeId, setPlaceId] = useState(() => places.find((place) => start(place))?.id ?? 'local');
@@ -344,7 +344,6 @@ export default function FilePanel({
   const [crumbScrolled, setCrumbScrolled] = useState(false);
   // The path being typed in the bar, with why the last one could not be gone to.
   const [typing, setTyping] = useState<{ value: string; error?: string } | null>(null);
-  const typingAt = useRef(0);
   const crumbBar = useRef<HTMLElement>(null);
   const focusTypeButton = useCallback(
     () =>
@@ -439,8 +438,9 @@ export default function FilePanel({
   );
 
   const go = useCallback(
-    async (directory?: string | null, own = ++navigation.current) => {
+    async (directory?: string | null, own = ++navigation.current, entries?: FileEntry[]) => {
       invalidateTree();
+      setTyping(null);
       setRoot(null);
       setCurrent(null);
       setFolders({});
@@ -459,7 +459,8 @@ export default function FilePanel({
       loadedScopeRef.current = { sessionKey, placeId: place.id };
       setRoot(where);
       setCurrent(where);
-      void load(where);
+      if (entries) setFolders({ [where]: { entries } });
+      else void load(where);
       return true;
     },
     [info, invalidateTree, load, place, sessionKey, start],
@@ -541,13 +542,49 @@ export default function FilePanel({
   } | null>(null);
 
   const reveal = useCallback(
-    async (path: string, line?: number, endLine?: number, at?: number, folderOnly = false) => {
+    async ({
+      path,
+      line,
+      endLine,
+      at,
+      folderOnly,
+      typed,
+    }: {
+      path: string;
+      line?: number;
+      endLine?: number;
+      at?: number;
+      folderOnly?: boolean;
+      typed?: string;
+    }) => {
       const own = ++navigation.current;
+      if (typed === undefined) setTyping(null);
       let directory = true;
       try {
-        directory = (await api().stat(place.id, path)).kind === 'directory';
+        directory =
+          isDrives(place, path) || (await api().stat(place.id, path)).kind === 'directory';
+        if (own !== navigation.current) return;
+        if (typed !== undefined) {
+          // A protected folder can be stat'ed but not read. Check it before leaving the box
+          // and use that same listing, including for slow network drives.
+          const entries = directory ? await api().list(place.id, path) : undefined;
+          if (own !== navigation.current) return;
+          setTyping(null);
+          focusTypeButton();
+          if (directory) {
+            await go(path, own, entries);
+            return;
+          }
+        }
       } catch (error) {
-        if (own === navigation.current) setMessage((error as Error).message);
+        if (own !== navigation.current) return;
+        if (typed !== undefined) setTyping({ value: typed, error: (error as Error).message });
+        else {
+          // A link may be the first request in a new place. Give it a usable tree even
+          // when the linked file disappeared before the panel could open it.
+          if (!loadedScopeRef.current && !(await go(undefined, own))) return;
+          if (own === navigation.current) setMessage((error as Error).message);
+        }
         return;
       }
       if (own !== navigation.current) return;
@@ -577,7 +614,7 @@ export default function FilePanel({
       }
       openFile(path, { targetPlace: place.id, pin: false, line, endLine, at }, own);
     },
-    [expandInCurrentTree, go, openFile, place, root, sessionKey, start, style],
+    [expandInCurrentTree, focusTypeButton, go, openFile, place, root, sessionKey, start, style],
   );
 
   const revealInTree = useCallback(
@@ -587,47 +624,35 @@ export default function FilePanel({
         switchPlace(targetPlaceId);
         return;
       }
-      void reveal(targetPath, undefined, undefined, undefined, folderOnly);
+      void reveal({ path: targetPath, folderOnly });
     },
     [placeId, reveal, switchPlace],
   );
 
-  // Goes where the bar's box says: into a folder, or to a file in its folder, opened. What cannot be gone to says why
-  // under the box and stays in it. The folder is read before it is gone to: the service's protected folders can be
-  // looked at but not read.
+  // A typed path competes with links, place changes and other navigation in the same tree.
   const goTyped = useCallback(
-    async (value: string) => {
-      const at = ++typingAt.current;
+    (value: string) => {
       const path = pathFromTyped(place, value);
-      const fail = (error: string) => at === typingAt.current && setTyping({ value, error });
       if (path === null)
-        return fail(t(place.drives ? 'files:pathBox.wholeWindows' : 'files:pathBox.whole'));
-      try {
-        const directory =
-          isDrives(place, path) || (await api().stat(place.id, path)).kind === 'directory';
-        if (directory) await api().list(place.id, path);
-        if (at !== typingAt.current) return;
-        setTyping(null);
-        if (directory) await go(path);
-        else await reveal(path);
-        focusTypeButton();
-      } catch (error) {
-        fail((error as Error).message);
-      }
+        return setTyping({
+          value,
+          error: t(place.drives ? 'files:pathBox.wholeWindows' : 'files:pathBox.whole'),
+        });
+      void reveal({ path, typed: value });
     },
-    [focusTypeButton, go, place, reveal, t],
+    [place, reveal, t],
   );
   const startTyping = useCallback(() => {
     if (!root) return;
-    typingAt.current++;
+    navigation.current++;
+    setNarrowViewing(false);
     setTyping({ value: typedPath(place, root) });
   }, [place, root]);
-  const handledTypeAt = useRef(typeAt);
   useEffect(() => {
-    if (!typeAt || handledTypeAt.current === typeAt || !root) return;
-    handledTypeAt.current = typeAt;
+    if (!typePath || !root) return;
     startTyping();
-  }, [root, startTyping, typeAt]);
+    typePath();
+  }, [root, startTyping, typePath]);
 
   // Handles conversation path-link requests once per unique `request.at`.
   useEffect(() => {
@@ -646,7 +671,7 @@ export default function FilePanel({
       handledScopeRef.current?.sessionKey === sessionKey &&
       handledScopeRef.current.placeId === place.id
     ) {
-      void reveal(request.path, request.line, request.endLine, request.at);
+      void reveal(request);
     } else {
       pending.current = {
         place: request.place,
@@ -666,7 +691,7 @@ export default function FilePanel({
     const asked = pending.current;
     if (asked?.place === place.id) {
       pending.current = null;
-      void reveal(asked.path, asked.line, asked.endLine, asked.at, asked.folderOnly);
+      void reveal(asked);
       return;
     }
     void go();
@@ -1266,7 +1291,10 @@ export default function FilePanel({
           spellCheck={false}
           value={typing.value}
           onFocus={(event) => event.currentTarget.select()}
-          onChange={(event) => setTyping({ value: event.target.value })}
+          onChange={(event) => {
+            navigation.current++;
+            setTyping({ value: event.target.value });
+          }}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
               event.preventDefault();
@@ -1274,13 +1302,13 @@ export default function FilePanel({
             } else if (event.key === 'Escape') {
               event.preventDefault();
               event.stopPropagation();
-              typingAt.current++;
+              navigation.current++;
               setTyping(null);
               focusTypeButton();
             }
           }}
           onBlur={() => {
-            typingAt.current++;
+            navigation.current++;
             setTyping(null);
           }}
         />
@@ -1455,7 +1483,7 @@ export default function FilePanel({
               <FolderOpen />
             </span>
             <p className="file-empty-note">{t('files:empty')}</p>
-            {root && (
+            {root && !isDrives(place, root) && (
               <div className="file-state-actions">
                 <button
                   type="button"
