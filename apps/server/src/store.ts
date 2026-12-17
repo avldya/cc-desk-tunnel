@@ -1638,6 +1638,7 @@ export class SessionStore {
       for (const [id, entry] of this.deviceNames()) {
         if (id === device.id) continue;
         if (entry.host) taken.push(entry.host);
+        taken.push(entry.hostname.toLowerCase());
         if (entry.alias) taken.push(entry.alias.toLowerCase());
       }
     }

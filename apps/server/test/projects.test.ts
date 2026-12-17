@@ -33,6 +33,21 @@ const create = (store: SessionStore, path: string, device = desktop, plain = fal
 const listed = (store: SessionStore) =>
   store.projects().map(({ device, path, name }) => [device.name, path, name ?? null]);
 
+test('a new SSH host and its shell variants cannot take an existing computer name', (t) => {
+  for (const name of ['DEVICE-Lab', 'device-lab-bash']) {
+    const f = fixture(t);
+    const owner = { ...desktop, name };
+    const joining = { ...laptop, name: 'Lab' };
+    f.store.seeDevice(owner);
+    f.reopen();
+    f.store.seeDevice(joining);
+    const assigned = f.store.deviceNames().get(joining.id)!.host;
+    assert.ok(assigned);
+    assert.notEqual(assigned, 'device-lab');
+    assert.equal(f.store.deviceNames().get(owner.id)?.hostname, name);
+  }
+});
+
 test('SSH hosts remain unique across UUID prefix collisions, aliases and restarts', (t) => {
   const f = fixture(t);
   const machines = ['工作站', '工作站', 'Build', 'Build', 'Build', 'Office'].map((name, i) => ({
