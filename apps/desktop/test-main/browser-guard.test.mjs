@@ -380,18 +380,19 @@ test('the service workers of the browser are no page’s to list or work', () =>
 });
 
 // A page refused for its certificate, as Electron tells browser-host.mjs of it; says what was answered.
-function certificateError(contents, url, error) {
-  let answer;
-  contents.emit(
-    'certificate-error',
-    { preventDefault() {} },
-    url,
-    error,
-    { fingerprint: 'sha256/test' },
-    (allow) => (answer = allow),
-    true,
-  );
-  return answer;
+function certificateError(contents, url, error, fingerprint = 'sha256/test') {
+  return new Promise((resolve) => {
+    let prevented = false;
+    contents.emit(
+      'certificate-error',
+      { preventDefault: () => (prevented = true) },
+      url,
+      error,
+      { fingerprint },
+      (allow) => resolve(allow && prevented),
+      true,
+    );
+  });
 }
 // The browser's own answer to a plain request of a host: one to be reached securely only (HSTS) it turns to https
 // itself.
@@ -447,7 +448,7 @@ test('a certificate warning is gone past only where a browser lets it, said in t
   host.proceed(tab.id);
   contents.emit('did-start-navigation', {}, 'https://router.test/', false, true);
   assert.equal(
-    certificateError(contents, 'https://router.test/', 'net::ERR_CERT_AUTHORITY_INVALID'),
+    await certificateError(contents, 'https://router.test/', 'net::ERR_CERT_AUTHORITY_INVALID'),
     true,
   );
   contents.emit('did-navigate', {}, 'https://router.test/');
@@ -484,7 +485,7 @@ test('a certificate warning is gone past only where a browser lets it, said in t
   });
   host.proceed(tab.id);
   assert.equal(
-    certificateError(contents, 'https://bank.test/', 'net::ERR_CERT_AUTHORITY_INVALID'),
+    await certificateError(contents, 'https://bank.test/', 'net::ERR_CERT_AUTHORITY_INVALID'),
     false,
   );
   assert.equal(await refused('https://old.test/', 'net::ERR_CERT_REVOKED'), false);
@@ -500,6 +501,100 @@ test('a certificate warning is gone past only where a browser lets it, said in t
   assert.equal(shown().security, 'plain');
   contents.emit('did-navigate', {}, 'http://localhost:3000/');
   assert.equal(shown().security, null);
+});
+
+test('a revoked certificate wins over both a pending check and a prior exception', async (t) => {
+  const fake = fakeElectron();
+  fake.electron.net = plainRequests(new Set());
+  const host = makeHost(t, fake);
+  t.after(() => host.dispose());
+  host.setPanel({ visible: true, x: 0, y: 0, width: 400, height: 300 });
+  const url = 'https://router.test/';
+  const tab = host.open(url);
+  const contents = tab.view.webContents;
+  const unknown = 'net::ERR_CERT_AUTHORITY_INVALID';
+  const revoked = 'net::ERR_CERT_REVOKED';
+  const settle = () => new Promise((done) => setTimeout(done, 20));
+  assert.equal(await certificateError(contents, url, unknown), false);
+  assert.equal(await certificateError(contents, url, revoked), false);
+  await settle();
+  assert.equal(tab.certificate.error, revoked);
+  assert.equal(tab.certificate.passable, false);
+
+  assert.equal(await certificateError(contents, url, unknown), false);
+  await settle();
+  host.proceed(tab.id);
+  assert.equal(await certificateError(contents, url, unknown), true);
+  assert.equal(await certificateError(contents, 'https://router.test:8443/', unknown), false);
+  assert.equal(await certificateError(contents, url, unknown, 'sha256/other'), false);
+  assert.equal(await certificateError(contents, url, revoked), false);
+  assert.equal(tab.certificate.passable, false);
+});
+
+test('a certificate exception is checked again and only concurrent HSTS probes are shared', async (t) => {
+  const fake = fakeElectron();
+  const requests = [];
+  fake.electron.net = {
+    request() {
+      const request = new EventEmitter();
+      request.end = () => requests.push(request);
+      request.abort = () => {};
+      return request;
+    },
+  };
+  const host = makeHost(t, fake);
+  t.after(() => host.dispose());
+  host.setPanel({ visible: true, x: 0, y: 0, width: 400, height: 300 });
+  const url = 'https://router.test/';
+  const tab = host.open(url);
+  const other = host.open(url);
+  const ask = (entry) =>
+    certificateError(entry.view.webContents, url, 'net::ERR_CERT_AUTHORITY_INVALID');
+  assert.equal(await ask(tab), false);
+  assert.equal(await ask(other), false);
+  assert.equal(requests.length, 1);
+  requests[0].emit('response', {});
+  await new Promise(setImmediate);
+  assert.equal(tab.certificate.passable, true);
+  assert.equal(other.certificate.passable, true);
+  host.proceed(tab.id);
+  const retry = ask(tab);
+  assert.equal(requests.length, 2);
+  requests[1].emit('redirect', 307, 'GET', url, { 'non-authoritative-reason': ['HSTS'] });
+  assert.equal(await retry, false);
+  assert.equal(tab.certificate.why, 'strict');
+  assert.equal(tab.certificate.passable, false);
+});
+
+test('no exception is offered on an inconclusive HSTS probe, but IP literals need no probe', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const failure of ['unavailable', 'network', 'timeout']) {
+    const fake = fakeElectron();
+    if (failure !== 'unavailable')
+      fake.electron.net = {
+        request() {
+          const request = new EventEmitter();
+          request.end = () => {
+            if (failure === 'network') request.emit('error', new Error('network'));
+          };
+          request.abort = () => {};
+          return request;
+        },
+      };
+    const host = makeHost(t, fake);
+    t.after(() => host.dispose());
+    host.setPanel({ visible: true, x: 0, y: 0, width: 400, height: 300 });
+    const url = 'https://router.test/';
+    const tab = host.open(url);
+    const ask = (address) =>
+      certificateError(tab.view.webContents, address, 'net::ERR_CERT_AUTHORITY_INVALID');
+    assert.equal(await ask(url), false);
+    t.mock.timers.tick(3001);
+    await new Promise(setImmediate);
+    assert.equal(tab.certificate.passable, false, failure);
+    assert.equal(await ask('https://127.0.0.1/'), false);
+    assert.equal(tab.certificate.passable, true);
+  }
 });
 
 test('a certificate says whose it is, who vouched for it, until when, and its fingerprint', () => {

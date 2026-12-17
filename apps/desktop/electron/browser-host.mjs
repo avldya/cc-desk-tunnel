@@ -207,17 +207,20 @@ export function createBrowserHost({
   // word on an earlier visit), on which a browser lets no certificate error be gone past. Asked of the browser
   // itself: it turns a plain address of such a host into a secure one before anything goes out. One that is not
   // such a host goes out as a plain request, without the user's sign-ins, and is let go at its first answer.
+  // Share only a probe still in flight. A previous visit says nothing about today's
+  // policy, and an inconclusive probe (null) cannot authorize an exception.
+  const probes = new Map();
   function strictTransport(site) {
-    let host;
-    try {
-      host = new URL(site).hostname;
-    } catch {
-      return Promise.resolve(false);
-    }
-    if (!net?.request || isIP(host.replace(/^\[|\]$/g, ''))) return Promise.resolve(false);
-    return new Promise((resolve) => {
+    const host = new URL(site).hostname;
+    if (isIP(host.replace(/^\[|\]$/g, ''))) return Promise.resolve(false);
+    if (!net?.request) return Promise.resolve(null);
+    if (probes.has(host)) return probes.get(host);
+    const probe = new Promise((resolve) => {
       let request;
+      let settled = false;
       const done = (strict) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         try {
           request?.abort();
@@ -226,11 +229,12 @@ export function createBrowserHost({
         }
         resolve(strict);
       };
-      const timer = setTimeout(() => done(false), 3000);
+      const timer = setTimeout(() => done(null), 3000);
       try {
         request = net.request({
           url: `http://${host}/`,
           redirect: 'manual',
+          cache: 'no-store',
           session: browserSession,
           useSessionCookies: false,
         });
@@ -238,12 +242,14 @@ export function createBrowserHost({
           done(/hsts/i.test(String(headers?.['non-authoritative-reason'] ?? ''))),
         );
         request.on('response', () => done(false));
-        request.on('error', () => done(false));
+        request.on('error', () => done(null));
         request.end();
       } catch {
-        done(false);
+        done(null);
       }
-    });
+    }).finally(() => probes.delete(host));
+    probes.set(host, probe);
+    return probe;
   }
   // How safe the connection of the tab's page is, as a browser's address bar says: `secure`, `plain` (not
   // encrypted), `refused` (warned of for its certificate), `passed` (its certificate is not trusted, and the user
@@ -643,8 +649,10 @@ export function createBrowserHost({
       tab.loading = false;
       refresh();
     });
+    let certificateCheck;
     contents.on('did-start-navigation', (_event, url, inPlace, mainFrame) => {
       if (!mainFrame || inPlace) return;
+      certificateCheck = undefined;
       tab.error = null;
       tab.certificate = null;
       tab.crashed = false;
@@ -678,27 +686,41 @@ export function createBrowserHost({
     contents.on('certificate-error', (event, url, error, certificate, callback, mainFrame) => {
       const site = siteOf(url);
       const key = `${site} ${certificate.fingerprint}`;
-      if (passed.has(key)) {
-        event.preventDefault();
-        return callback(true);
-      }
-      callback(false);
-      if (!mainFrame) return;
-      const passable = PASSABLE.has(error);
-      tab.certificate = {
+      // An exception for an untrusted issuer cannot override a later revocation.
+      const passable =
+        site?.startsWith('https://') && certificate.fingerprint && PASSABLE.has(error);
+      const cached = passable && passed.has(key);
+      if (!passable) passed.delete(key);
+      const warning = {
         key,
         error,
         passable: passable ? null : false,
         why: passable ? null : 'invalid',
       };
-      for (const listener of tabListeners) listener({ type: 'certificate', tab, error });
-      if (passable)
-        void strictTransport(site).then((strict) => {
-          if (tab.certificate?.key !== key) return;
-          tab.certificate.passable = !strict;
-          tab.certificate.why = strict ? 'strict' : null;
-          changed();
-        });
+      if (mainFrame) certificateCheck = warning;
+      const refuse = () => {
+        callback(false);
+        if (!mainFrame) return;
+        tab.certificate = warning;
+        for (const listener of tabListeners) listener({ type: 'certificate', tab, error });
+      };
+      // Electron needs preventDefault synchronously if the callback might later allow
+      // this request. Every other request is refused immediately.
+      if (cached) event.preventDefault();
+      else refuse();
+      if (!passable || (!cached && !mainFrame)) return;
+      void strictTransport(site).then((strict) => {
+        if (closed || contents.isDestroyed() || (mainFrame && certificateCheck !== warning)) {
+          if (cached) callback(false);
+          return;
+        }
+        if (cached && strict === false && passed.has(key)) return callback(true);
+        if (strict) passed.delete(key);
+        warning.passable = strict === false;
+        warning.why = strict ? 'strict' : strict === null ? 'invalid' : null;
+        if (cached) refuse();
+        if (mainFrame) changed();
+      });
     });
     contents.on('did-fail-load', (_event, code, description, url, mainFrame) => {
       // -3 is a load given up for another, as a click on a second link while the first loads.
