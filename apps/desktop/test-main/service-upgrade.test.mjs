@@ -5,8 +5,10 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { PROTOCOL_VERSION } from '@cc-desk-tunnel/protocol';
 import { probeService, upgradeService } from '../electron/service-upgrade.mjs';
 
-// A 0.3.2 service: signs in only a client of protocol 17, and answers an update check with `found`.
+// Each old service accepts only the protocol it shipped with.
 async function upgrade(found, service = '0.3.2', confirm) {
+  const old = service === '0.3.30' ? 36 : 17;
+  const latest = service === '0.3.30' ? '0.3.31' : '0.3.4';
   const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
   await new Promise((resolve) => server.once('listening', resolve));
   const received = [];
@@ -15,14 +17,14 @@ async function upgrade(found, service = '0.3.2', confirm) {
     socket.on('message', (raw) => {
       const message = JSON.parse(raw.toString());
       received.push(message);
-      if (message.type === 'auth' && message.protocolVersion !== 17)
+      if (message.type === 'auth' && message.protocolVersion !== old)
         send({ type: 'connection.error', code: 'version_mismatch', message: '版本不一致' });
       else if (message.type === 'auth') send({ type: 'ready', update: { state: 'idle' } });
       else if (message.type === 'service.update.check')
-        send({ type: 'service.update', state: found, latest: '0.3.4' });
+        send({ type: 'service.update', state: found, latest });
       else if (message.type === 'service.update.install') {
-        send({ type: 'service.update', state: 'installing', latest: '0.3.4', detail: '安装依赖' });
-        send({ type: 'service.update', state: 'restarting', latest: '0.3.4' });
+        send({ type: 'service.update', state: 'installing', latest, detail: '安装依赖' });
+        send({ type: 'service.update', state: 'restarting', latest });
       }
     });
   });
@@ -51,6 +53,21 @@ test('a newer client signs in to an older service with its protocol version and 
     ],
   );
   assert.deepEqual(updates, ['available', 'installing', 'restarting']);
+});
+
+test('only the upgrade connection speaks protocol 36 to a 0.3.30 service', async (t) => {
+  const { result, received } = await upgrade('available', '0.3.30');
+  assert.equal(result, '0.3.31');
+  assert.deepEqual(
+    received.map((message) => [message.type, message.protocolVersion ?? message.version]),
+    [
+      ['auth', 36],
+      ['service.update.check', undefined],
+      ['service.update.install', '0.3.31'],
+    ],
+  );
+  const reconnected = await probe(t, { type: 'ready' });
+  assert.equal(reconnected.received[0].protocolVersion, PROTOCOL_VERSION);
 });
 
 test('a service that cannot upgrade from here says why', async () => {

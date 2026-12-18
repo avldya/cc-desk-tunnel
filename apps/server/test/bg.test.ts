@@ -683,6 +683,51 @@ test('server aggregates bg.offer into devices[].bg and forwards bg CLI commands 
   assert.equal(closeCode, 4002);
 });
 
+test('services resolves whole aliases and stable SSH hosts without rerouting after a disconnect', async (t) => {
+  const fx = await serverFixture(t);
+  const office = await fx.connectPeer({ deviceName: 'Office', tunnel: false });
+  const other = await fx.connectPeer({ deviceName: 'Other', tunnel: false });
+  const session = fx.server.store.create(randomUUID(), 'test', 'D:\\app', {
+    id: office.deviceId,
+    name: 'Office',
+  }).id;
+  const requestId = randomUUID();
+  other.socket.send(
+    JSON.stringify({
+      type: 'device.rename',
+      requestId,
+      deviceId: other.deviceId,
+      name: 'Office-Bash',
+    }),
+  );
+  assert.ok((await other.next('response', (message) => message.requestId === requestId)).ok);
+  async function target(on: string) {
+    const socket = connect(fx.socketPath);
+    socket.setTimeout(10_000, () => socket.destroy());
+    socket.write(JSON.stringify({ session, action: 'list', on }) + '\n');
+    let text = '';
+    socket.on('data', (chunk) => (text += chunk));
+    await once(socket, 'close');
+    const result: BgCommandOutcome = JSON.parse(text);
+    return result.outcome === 'listed' ? result.devices[0].host : result.outcome;
+  }
+  assert.equal(await target('device-bash'), 'device-office');
+  assert.equal(await target('device-office-bash'), 'device-office');
+  assert.equal(await target('office-bash'), 'device-other');
+  assert.equal(await target('Office-Bash-pwsh'), 'device-other');
+  assert.equal(await target('Office'), 'device-office');
+  const twin = await fx.connectPeer({ deviceName: 'Office', tunnel: false });
+  await office.next('devices', (message) => message.devices.length === 3);
+  assert.equal(await target('Office'), 'unknown');
+  office.messages.length = 0;
+  twin.socket.close();
+  other.socket.close();
+  await office.next('devices', (message) => message.devices.length === 1);
+  assert.equal(await target('Office'), 'unknown');
+  assert.equal(await target('office-bash'), 'unknown');
+  assert.equal(await target('device-office-bash'), 'device-office');
+});
+
 test('services wait resolves on state change, survives transient reconnects, and returns non-zero on timeout or offline', async (t) => {
   const fx = await serverFixture(t, 3000);
   const devId = randomUUID();

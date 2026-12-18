@@ -33,6 +33,44 @@ const create = (store: SessionStore, path: string, device = desktop, plain = fal
 const listed = (store: SessionStore) =>
   store.projects().map(({ device, path, name }) => [device.name, path, name ?? null]);
 
+test('a new SSH host and its shell variants cannot take an existing computer name', (t) => {
+  for (const name of ['DEVICE-Lab', 'device-lab-bash']) {
+    const f = fixture(t);
+    const owner = { ...desktop, name };
+    const joining = { ...laptop, name: 'Lab' };
+    f.store.seeDevice(owner);
+    f.reopen();
+    f.store.seeDevice(joining);
+    const assigned = f.store.deviceNames().get(joining.id)!.host;
+    assert.ok(assigned);
+    assert.notEqual(assigned, 'device-lab');
+    assert.equal(f.store.deviceNames().get(owner.id)?.hostname, name);
+  }
+});
+
+test('SSH hosts remain unique across UUID prefix collisions, aliases and restarts', (t) => {
+  const f = fixture(t);
+  const machines = ['工作站', '工作站', 'Build', 'Build', 'Build', 'Office'].map((name, i) => ({
+    id: `abcdef0${i}-1234-4000-8000-000000000001`,
+    name,
+  }));
+  f.store.seeDevice(machines[0]!);
+  f.store.renameDevice(machines[0]!, 'DEVICE-office', []);
+  for (const machine of machines.slice(1)) f.store.seeDevice(machine);
+  const hosts = () => machines.map(({ id }) => f.store.deviceNames().get(id)!.host);
+  const assigned = hosts();
+  assert.equal(new Set(assigned).size, machines.length);
+  assert.equal(assigned[0], 'device-abcdef');
+  assert.equal(assigned[2], 'device-build');
+  assert.notEqual(assigned[5], 'device-office');
+  for (const reserved of ['device', 'device-pwsh', 'device-build', 'DEVICE-BUILD-BASH'])
+    assert.throws(() => f.store.renameDevice(machines[0]!, reserved, []), { code: 'name_taken' });
+  assert.equal(f.store.deviceNames().get(machines[0]!.id)?.alias, 'DEVICE-office');
+  f.reopen();
+  for (const machine of [...machines].reverse()) f.store.seeDevice({ ...machine, name: 'renamed' });
+  assert.deepEqual(hosts(), assigned);
+});
+
 test('a folder a session is made in becomes a project, but for a plain session', (t) => {
   const { store } = fixture(t);
   const first = create(store, 'D:\\项目\\甲');
@@ -110,6 +148,19 @@ test('a project moved to another folder keeps its place and name, or joins the p
     ['台式机', 'D:\\丁', null],
     ['台式机', 'D:\\项目\\乙', '乙方'],
   ]);
+});
+
+test('the projects are listed in the order they were put in, one left out or added after coming last', (t) => {
+  const made = fixture(t);
+  const { store } = made;
+  for (const path of ['D:\\甲', 'D:\\乙', 'D:\\丙']) create(store, path);
+  store.orderProjects(desktop.id, ['D:\\丙', 'd:\\甲']);
+  create(store, 'D:\\丁');
+  const paths = (list: ReturnType<typeof listed>) => list.map(([, path]) => path);
+  assert.deepEqual(paths(listed(store)), ['D:\\丙', 'D:\\甲', 'D:\\乙', 'D:\\丁']);
+  // A library from before projects had an order lists them as they were made.
+  store.database.exec('ALTER TABLE projects DROP COLUMN position');
+  assert.deepEqual(paths(listed(made.reopen())), ['D:\\甲', 'D:\\乙', 'D:\\丙', 'D:\\丁']);
 });
 
 test('a computer signing in under a new name renames it in its projects', (t) => {

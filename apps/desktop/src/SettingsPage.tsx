@@ -43,6 +43,7 @@ import { selfUpdating, updatePolicy } from './client-update-policy.ts';
 import GlobalInstructions from './GlobalInstructions.tsx';
 import IdleCompactionSettings from './IdleCompactionSettings.tsx';
 import IdentitySettings from './IdentitySettings.tsx';
+import DeviceSettings from './DeviceNames.tsx';
 import PluginSettings, { pluginEventName } from './PluginSettings.tsx';
 import SettingsPanel from './SettingsPanel.tsx';
 import { useShared } from './shared.ts';
@@ -116,7 +117,6 @@ const pageHelp: Partial<Record<Section, string>> = {
   browser: 'built-in-browser',
   notifications: 'background',
   shortcuts: 'conversation',
-  identity: 'background#identity',
   context: 'context',
   shell: 'execution#shell',
   web: 'browser',
@@ -1227,7 +1227,7 @@ export default function SettingsPage({
         (item.id !== 'browser' || (hasBrowser() && !back)) &&
         (item.id !== 'install' ||
           (browser && /Android.*Mobile|iPhone|iPod/i.test(navigator.userAgent))) &&
-        (!browser || !['context', 'claude', 'instructions'].includes(item.id)) &&
+        (!browser || !['identity', 'context', 'claude', 'instructions'].includes(item.id)) &&
         (item.id !== 'account' || native || !browser) &&
         (item.id !== 'context' || native) &&
         (item.id !== 'shell' || (native && !browser && !!here && platformOf(here) === 'win32')) &&
@@ -1314,9 +1314,16 @@ export default function SettingsPage({
                 intro={t('settings:simulation.instructions')}
               />
             )
-          ) : section === 'identity' ? (
+          ) : section === 'identity' && !browser ? (
             <Page title={sectionName(t, 'identity')} intro={t('settings:scope.everyDevice')}>
+              <SettingsHeading help="background#identity">
+                {t('settings:identity.heading')}
+              </SettingsHeading>
               <IdentitySettings client={client} />
+              <SettingsHeading help="devices#names">
+                {t('settings:devices.heading')}
+              </SettingsHeading>
+              <DeviceSettings client={client} browser={browser} />
             </Page>
           ) : section === 'context' ? (
             <Page title={sectionName(t, 'context')} intro={t('settings:scope.everyDevice')}>

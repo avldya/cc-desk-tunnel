@@ -429,10 +429,44 @@ export type Resources = {
       fullProtocolDetail: '让 Claude 的代码读写所有站点的 Cookie、改浏览器的安全开关';
       risk: '风险升高';
     };
+    security: {
+      secure: '连接是安全的';
+      plain: '连接不安全';
+      refused: '连接不安全';
+      passed: '连接不安全';
+      warnAgain: '重新启用警告';
+      notSecure: '不安全';
+    };
+    certificate: {
+      title: '你的连接不是私密连接';
+      risk: '攻击者可能会试图从 {{host}} 窃取你的信息（例如：密码、消息或信用卡信息）。';
+      advanced: '高级';
+      hide: '隐藏详情';
+      back: '返回安全连接';
+      reload: '重新加载';
+      why: {
+        authority: '此服务器无法证明其所在网域是 {{host}}，因为它使用的安全证书不受信任。出现此问题的原因可能是配置有误，或是有攻击者拦截你的连接。';
+        name: '此服务器无法证明其所在网域是 {{host}}，因为它的安全证书不是颁发给这个网域的。出现此问题的原因可能是配置有误，或是有攻击者拦截你的连接。';
+        date: '此服务器无法证明其所在网域是 {{host}}，因为它的安全证书已过期或尚未生效。出现此问题的原因可能是配置有误，或是有攻击者拦截你的连接。';
+        revoked: '此服务器无法证明其所在网域是 {{host}}，因为它的安全证书已被吊销。';
+        other: '此服务器无法证明其所在网域是 {{host}}。出现此问题的原因可能是配置有误，或是有攻击者拦截你的连接。';
+      };
+      proceed: '继续前往 {{host}}（不安全）';
+      strict: '你目前无法访问 {{host}}，因为此网站使用了 HSTS。网络错误和攻击通常是暂时的，因此，此网页稍后可能会恢复正常。';
+      dialog: '{{host}} 的证书';
+      unknown: '没有这个网页的证书信息。';
+      valid: '证书有效';
+      invalid: '证书无效';
+      subject: '颁发对象';
+      issuer: '颁发者';
+      validity: '有效期';
+      fingerprint: 'SHA-256 指纹';
+      named: '{{name}}（{{organization}}）';
+    };
   };
   cli: {
     help: {
-      main: 'ccdt：在自己的终端里使用 CC Desk Tunnel 服务端上的原版 Claude Code，与图形客户端共用会话。\n\n用法：\n  ccdt                   接着当前目录这个项目最近的会话；没有就新建\n  ccdt -r                从当前项目的会话里选一个打开（加 --all 从全部会话里选）\n  ccdt new [标题]        在当前目录新建会话\n  ccdt sessions [--all]  列出当前项目的会话；--all 列出全部；--json 输出 JSON\n  ccdt online            不开终端，让这台电脑保持在线，Claude 可以在这里执行命令、留后台服务；\n                         断线自动重连，Ctrl+C 结束。无图形界面的服务器上可放到后台运行\n  ccdt forward           端口转发：列出；add <端口> <地址> [名称] 添加，remove 删除，on|off 开关；\n                         添加和打开须在终端里确认\n  ccdt mcp               本机 MCP：list 列出，get 查看，add|add-json 添加，remove 删除，enable|disable 开关；\n                         写法同 claude mcp，修改后即时生效\n  ccdt memory            当前项目的记忆：单独一份还是和哪些项目共用；--json 输出 JSON。\n                         link <项目> 关联到另一个项目的记忆，unlink 取消关联，\n                         use <项目|default> --session <会话> 让一个会话用别的项目的记忆\n  ccdt usage [--here]    订阅额度与调用统计；--here 只统计这台电脑\n  ccdt account           Claude 账号：当前用订阅还是 API key；api-key 添加或更换 API key，\n                         api-key remove 删除，use subscription|api-key 切换；--json 输出 JSON\n  ccdt config            查看和修改设置：在终端里用方向键逐项选择\n  ccdt config 名称 [值]  查看或修改一项，供脚本使用；值写 default 恢复默认\n  ccdt server            已登录的服务端：选一个作为默认连接的，或登录新的\n  ccdt login [wss 地址]  登录服务端；不写地址时从图形客户端保存的里选。--fingerprint 证书指纹，\n                         --token-stdin 从标准输入读凭据，--no-save 不保存\n  ccdt logout            退出一个服务端（登录了几个时先选），其他的不受影响\n  ccdt open <会话 ID>    按 ID 打开（ID 可只写开头几位），供脚本使用\n  ccdt upgrade [--yes]   升级服务端（升级前会问；--yes 不问），再把 ccdt 换成与服务端相同的版本；\n                         有会话正在运行时会说明，可以选择强行升级（--force 不问）\n  ccdt upgrade --check   只检查有没有新版本\n  ccdt --version         版本，须与服务端相同\n\n供程序和其他 agent 使用（写法同 claude -p；详见 ccdt help agents）：\n  ccdt -p "任务"         在当前目录的项目里新建会话、发出任务，这一轮结束后输出 Claude 的回复\n                         -c 接最近的会话，-r <会话> 接指定的会话，--bg 发出后立即返回，\n                         --queue 排进队列，等前面的做完再作为新的一轮发出\n  ccdt status <会话>     在做什么、在等什么、任务清单做到哪\n  ccdt tell <会话> "…"   追加指示：运行中就加进正在进行的这一轮；--queue 改为排队\n  ccdt wait <会话>       等到这一轮结束，或 Claude 等人批准、回答\n  ccdt approve|deny <会话>  批准或拒绝 Claude 等待的请求，再等到它下次停下；ccdt answer <会话> "答案" 回答提问\n  ccdt logs <会话>       最近的对话和工具调用\n  ccdt stop <会话>       停止正在进行的这一轮；会话开在 ccdt 终端里时关闭终端\n  ccdt mute|unmute <会话>  免打扰：各窗口不提醒、插件不推送这个会话；unmute 恢复\n  ccdt acp               作为 ACP（Agent Client Protocol）agent 运行，供 Zed、JetBrains、acpx 等接入\n\n选项：\n  -s                     先选服务端，再做后面的事，如 ccdt -s -r\n  --server <名称>        直接指定服务端：图形客户端里的连接名、主机名或地址，写出能区分的一段即可\n  --compose              本次一开始就打开本地输入框；一直如此：ccdt config ccdt.composeOpen on\n  --no-compose           本次不用本地输入框，打开键照常交给 Claude Code；一直不用：ccdt config ccdt.compose off\n不指定服务端时连接上一次连接的服务端。\n\n终端里：\n  Ctrl+]                 在底部打开本地输入框：在本机写好整条消息，打字不用等网络，上方 Claude Code 照常显示；\n                         Enter 发出，再按一次收起。换成 F2：ccdt config ccdt.compose f2\n\n用法和本地的 claude 一样：窗口开着它就一直运行，断网会自动接回；退出 Claude Code 或关掉窗口就结束。';
+      main: 'ccdt：在自己的终端里使用 CC Desk Tunnel 服务端上的原版 Claude Code，与图形客户端共用会话。\n\n用法：\n  ccdt                   接着当前目录这个项目最近的会话；没有就新建\n  ccdt -r                从当前项目的会话里选一个打开（加 --all 从全部会话里选）\n  ccdt new [标题]        在当前目录新建会话\n  ccdt sessions [--all]  列出当前项目的会话；--all 列出全部；--json 输出 JSON\n  ccdt online            不开终端，让这台电脑保持在线，Claude 可以在这里执行命令、留后台服务；\n                         断线自动重连，Ctrl+C 结束。无图形界面的服务器上可放到后台运行\n  ccdt forward           端口转发：列出；add <端口> <地址> [名称] 添加，remove 删除，on|off 开关；\n                         添加和打开须在终端里确认\n  ccdt mcp               本机 MCP：list 列出，get 查看，add|add-json 添加，remove 删除，enable|disable 开关；\n                         写法同 claude mcp，修改后即时生效\n  ccdt memory            当前项目的记忆：单独一份还是和哪些项目共用；--json 输出 JSON。\n                         link <项目> 关联到另一个项目的记忆，unlink 取消关联，\n                         use <项目|default> --session <会话> 让一个会话用别的项目的记忆\n  ccdt devices           你的各台电脑：名字、主机名、是否在线、Claude 连接用的主机名；--json 输出 JSON。\n                         rename <电脑> <名字> 起名，rename <电脑> 不写名字时恢复为主机名\n  ccdt usage [--here]    订阅额度与调用统计；--here 只统计这台电脑\n  ccdt account           Claude 账号：当前用订阅还是 API key；api-key 添加或更换 API key，\n                         api-key remove 删除，use subscription|api-key 切换；--json 输出 JSON\n  ccdt config            查看和修改设置：在终端里用方向键逐项选择\n  ccdt config 名称 [值]  查看或修改一项，供脚本使用；值写 default 恢复默认\n  ccdt server            已登录的服务端：选一个作为默认连接的，或登录新的\n  ccdt login [wss 地址]  登录服务端；不写地址时从图形客户端保存的里选。--fingerprint 证书指纹，\n                         --token-stdin 从标准输入读凭据，--no-save 不保存\n  ccdt logout            退出一个服务端（登录了几个时先选），其他的不受影响\n  ccdt open <会话 ID>    按 ID 打开（ID 可只写开头几位），供脚本使用\n  ccdt upgrade [--yes]   升级服务端（升级前会问；--yes 不问），再把 ccdt 换成与服务端相同的版本；\n                         有会话正在运行时会说明，可以选择强行升级（--force 不问）\n  ccdt upgrade --check   只检查有没有新版本\n  ccdt --version         版本，须与服务端相同\n\n供程序和其他 agent 使用（写法同 claude -p；详见 ccdt help agents）：\n  ccdt -p "任务"         在当前目录的项目里新建会话、发出任务，这一轮结束后输出 Claude 的回复\n                         -c 接最近的会话，-r <会话> 接指定的会话，--bg 发出后立即返回，\n                         --queue 排进队列，等前面的做完再作为新的一轮发出\n  ccdt status <会话>     在做什么、在等什么、任务清单做到哪\n  ccdt tell <会话> "…"   追加指示：运行中就加进正在进行的这一轮；--queue 改为排队\n  ccdt wait <会话>       等到这一轮结束，或 Claude 等人批准、回答\n  ccdt approve|deny <会话>  批准或拒绝 Claude 等待的请求，再等到它下次停下；ccdt answer <会话> "答案" 回答提问\n  ccdt logs <会话>       最近的对话和工具调用\n  ccdt stop <会话>       停止正在进行的这一轮；会话开在 ccdt 终端里时关闭终端\n  ccdt mute|unmute <会话>  免打扰：各窗口不提醒、插件不推送这个会话；unmute 恢复\n  ccdt acp               作为 ACP（Agent Client Protocol）agent 运行，供 Zed、JetBrains、acpx 等接入\n\n选项：\n  -s                     先选服务端，再做后面的事，如 ccdt -s -r\n  --server <名称>        直接指定服务端：图形客户端里的连接名、主机名或地址，写出能区分的一段即可\n  --compose              本次一开始就打开本地输入框；一直如此：ccdt config ccdt.composeOpen on\n  --no-compose           本次不用本地输入框，打开键照常交给 Claude Code；一直不用：ccdt config ccdt.compose off\n不指定服务端时连接上一次连接的服务端。\n\n终端里：\n  Ctrl+]                 在底部打开本地输入框：在本机写好整条消息，打字不用等网络，上方 Claude Code 照常显示；\n                         Enter 发出，再按一次收起。换成 F2：ccdt config ccdt.compose f2\n\n用法和本地的 claude 一样：窗口开着它就一直运行，断网会自动接回；退出 Claude Code 或关掉窗口就结束。';
       agents: 'ccdt 供程序和其他 agent 使用：把任务交给服务端上的 Claude Code，跟进到它完成。\n会话和图形客户端里的是同一个：窗口里能看到它在做什么，也能插话、批准。\n\n派发（写法同 claude -p）：\n  ccdt -p "任务" [选项]\n    默认在当前目录的项目里新建会话；-c 接这个项目最近的会话；-r <会话> 接指定会话\n    --bg                    发出后立即返回会话 ID，不等结果\n    --queue                 排进会话的队列：前面的这一轮（和排着的）做完后作为新的一轮发出，\n                            等的就是它那一轮；会话空闲、队列为空时立即发出\n    --output-format text|json|stream-json   默认 text：只输出 Claude 最后的回复；\n                            stream-json 逐行输出文字、思考、工具调用与结果、状态\n    --permission-mode auto|default|plan|acceptEdits|bypassPermissions\n    --model <模型>  --effort low|medium|high|xhigh|max  --title <标题>\n    --timeout <秒>          最多等这么久；到时仍在运行就返回（退出码 6）\n  任务也可以从标准输入传入：echo "任务" | ccdt -p\n\n跟进（<会话> 写会话 ID，可只写开头几位）：\n  ccdt status <会话> [--json]     在做什么、在等什么、任务清单做到哪\n  ccdt wait <会话> [--timeout 秒] [--output-format …]   等到这一轮结束或需要人处理\n  ccdt tell <会话> "补充"          追加指示；Claude 正在做时加进这一轮，用来中途纠偏；\n                                  加 --queue 改为排队，等这一轮做完再发\n  ccdt approve <会话> [--mode auto|acceptEdits|default]   批准请求；--mode 只用于计划\n  ccdt deny <会话> ["意见"]        拒绝；对计划，意见是让它怎么改\n  ccdt answer <会话> "答案1" ["答案2" …]   按顺序回答 Claude 的提问；多选用逗号隔开\n  ccdt logs <会话> [--last N] [--json]   最近 N 条（默认 20）对话和工具调用\n  ccdt stop <会话>                停止这一轮；会话开在 ccdt 终端里时关闭终端\n  ccdt mute|unmute <会话>         免打扰或恢复：派发的会话不想打扰人时用\n  ccdt sessions [--all] --json    列出会话\n\n本机 MCP（写法同 claude mcp，非交互即可执行，改完即时生效）：\n  ccdt mcp list [--json] [--server <名称>]        列出这台电脑配置的 MCP（密钥已打码）\n  ccdt mcp get <名称> [--json] [--server <名称>]  查看一项配置（密钥已打码）\n  ccdt mcp add [选项] <名称> <命令|URL> [-- 参数…]  添加：-t stdio|http|sse、-e KEY=VAL、-H "K: V"、--cwd、--server、--all-services\n  ccdt mcp add-json [--server <名称>|--all-services] <名称> <JSON|->  用 JSON 添加（- 表示从标准输入读）\n  ccdt mcp remove <名称>                          删除\n  ccdt mcp enable|disable [--server <名称>|--all-services] <名称>     开关\n  新加的默认只给当前服务端用，enable/disable 默认只改当前服务端；--server 指定服务端，--all-services 给所有服务端。\n\nACP：会说 Agent Client Protocol 的编辑器和 agent（Zed、JetBrains、acpx 等）把 ccdt acp 配成 agent 命令即可，\n会话就在启动它的目录对应的项目里。\n\n退出码：0 完成（或 --bg 已发出）；2 在等批准、回答或终端里的确认；3 失败；4 已停止（排着的消息因队列暂停或被撤回而没发出也是 4）；5 连不上或未登录；\n6 到 --timeout 时仍在运行；1 其他错误。结果在标准输出，说明和下一步该怎么做在标准错误。\n\njson 结果：{"session_id","state","result","is_error","approval"?,"queued"?}。state 为 completed、background（这一轮\n结束，后台任务还在运行，完成后 Claude 会自动接着做）、awaiting_approval、awaiting_answer、awaiting_terminal（ccdt 终端在等确认）、\nfailed、cancelled、running，以及 --queue 时的 queue_paused（队列暂停，这条还排着）、withdrawn（被撤回）。\nqueued 是会话队列里还排着的：{"count","paused"}，ccdt status --json 里也有。\napproval 说明在等什么：{"kind":"tool","tool","input","reason"?}、{"kind":"plan","plan"}\n或 {"kind":"question","questions":[{"question","options","multiSelect"}]}。\n\n审批：Claude 请求批准或提问时，ccdt -p 和 ccdt wait 停下来，交给调用方用 approve、deny、answer 处理。\n这三个命令回复后像 ccdt -p 一样接着等、输出结果、退出码相同，等待期间提供这台电脑的执行通道；\n加 --bg 只回复不等（之后命令要在这台电脑上运行时，需图形客户端或 ccdt online 开着）。\n图形客户端里同时也能处理，谁先回答算谁的。要少被问，派发时带 --permission-mode。\n\n会话开在 ccdt 终端里时：tell、-p -r 和 acp 像在终端里输入一样发进去（Claude 正在做时加进这一轮），\nwait 等到 Claude 说完；终端在等确认时返回 awaiting_terminal，要在终端里处理。\n\n用法提示：\n- 任务长时，把 ccdt -p 放进你自己的后台任务里跑，它结束时你就会得知；或用 --bg 发出，之后 ccdt wait。\n- Claude 在哪台电脑上执行命令：会话所在的那台，新建的会话就是运行 ccdt 的这台。\n  ccdt -p 等待期间自己提供这台电脑的执行通道；用 --bg 发出后，要有图形客户端或 ccdt online 开着。\n- 从服务端发到这台电脑的命令里，ccdt 默认用那个服务端（不改用户的默认服务端）；没有登录那个服务端时会报错，用 --server 指定。';
     };
     cancelled: '已取消。';
@@ -884,6 +918,20 @@ export type Resources = {
       sessionShared: '记忆和 {{projects}} 共用 · ccdt memory 查看或取消';
       sessionChosen: '记忆用的是 {{project}} 的（为这个会话选的）· ccdt memory use default --session {{id}} 恢复';
       separator: '、';
+    };
+    devices: {
+      usage: '用法：\n  ccdt devices                     你的各台电脑：名字、主机名、是否在线、Claude 连接用的主机名；--json 输出 JSON\n  ccdt devices rename <电脑> <名字>   给电脑起名，各个窗口、ccdt 和 Claude 都用它\n  ccdt devices rename <电脑>          不写名字：恢复为它的主机名\n\n电脑可以写它现在的名字、主机名、Claude 连接用的主机名（如 device-laptop），或 ID 的开头几位。\nClaude 连接它用的主机名不随名字改变。';
+      unknown: '没有 devices {{action}} 这个子命令。';
+      none: '服务端还不知道你的任何电脑。';
+      here: '{{name}}（这台电脑）';
+      hostname: '主机名 {{name}}';
+      online: '在线';
+      offline: '离线';
+      renameNeeded: '要写给哪台电脑起名：ccdt devices rename <电脑> <名字>。你的电脑有：';
+      noMatch: '没有找到电脑“{{ref}}”。你的电脑有：';
+      ambiguous: '“{{ref}}”对得上不止一台电脑，请写得更具体：';
+      renamed: '这台电脑现在叫“{{name}}”（主机名 {{hostname}}）。各个窗口、ccdt 和 Claude 都用这个名字。';
+      reset: '这台电脑恢复为主机名 {{hostname}}。';
     };
     account: {
       inUse: '当前使用：{{what}}';
@@ -1484,6 +1532,15 @@ export type Resources = {
     close: '关闭文件面板';
     current: '当前位置';
     up: '上一级';
+    drives: '此电脑';
+    pathBox: {
+      open: '输入路径';
+      label: '要前往的路径';
+      hint: '输入完整路径，如 /home/me/project';
+      hintWindows: '输入完整路径，如 D:\\projects';
+      whole: '需要从 / 开始的完整路径。';
+      wholeWindows: '需要带盘符的完整路径，如 D:\\projects；暂不支持网络路径（\\\\服务器\\共享）。';
+    };
     folders: {
       work: '会话在服务端的工作目录';
       records: 'Claude 在服务端记下的：记忆、对话记录';
@@ -1831,11 +1888,11 @@ export type Resources = {
         words: '项目 文件夹 分叉 编辑重发 置顶 重命名 导出 移除 普通会话 最近';
         blocks: {
           list1: readonly [
-            '**项目**：左栏“项目”旁点 + 添加，可以改名。在 `ccdt` 里开会话，也会把那个文件夹登记为项目。',
+            '**项目**：左栏“项目”旁点 + 添加，可以改名。在 `ccdt` 里开会话，也会把那个文件夹登记为项目。按住项目那一行拖到别的项目前后，或在项目的右键菜单（或 ⋯）里选“上移”“下移”，可以调整顺序；置顶的项目在别的电脑上也排在这台电脑的项目前面。',
             '**普通会话**：点“新建会话”得到，不属于项目，列在“最近”。工作目录默认在“文档\\CC Desk Tunnel”下，可在[常规](settings:general)里更换。',
           ];
           list2: readonly [
-            '**各端同一份项目**：项目由服务端登记，每台电脑、浏览器和 `ccdt` 看到的一样，离线电脑的项目也在；改名各端一致。',
+            '**各端同一份项目**：项目由服务端登记，每台电脑、浏览器和 `ccdt` 看到的一样，离线电脑的项目也在；改名和顺序各端一致。',
             '**移除项目**：只是不再列为项目。文件夹、会话和项目记忆都不动，其中的会话变成普通会话；再添加同一个文件夹，就都回来了。',
           ];
           list3: readonly [
@@ -1959,6 +2016,12 @@ export type Resources = {
             '服务端上以编号命名的文件夹是会话的工作目录，旁边标出它属于哪个项目或会话。',
             '在服务端时，路径栏右端的两个按钮分别打开会话的工作目录，和 Claude 为它记下的记忆、对话记录。',
           ];
+          list3: readonly [
+            '**输入路径**：点路径栏的空白处或它右端的输入按钮，路径栏变成输入框，直接输入或粘贴完整路径，Enter 前往，Esc 退回。是文件就打开它；不存在或没有权限时，框下会说明原因。',
+            '**别的盘**：在 Windows 电脑上（本机或其他电脑），从盘的根目录再点“上一级”，就到了“此电脑”，列出各个盘，点一个进入；也可以直接输入 `D:\\`。',
+          ];
+          pathFigure: '路径栏：第一格“此电脑”列出各个盘，右端的按钮切换成输入框。';
+          pathActions: readonly ['试试输入路径'];
           prompts1: {
             title: '也可以直接让 Claude 搬';
             items: readonly [
@@ -1971,6 +2034,7 @@ export type Resources = {
         news: {
           list1: '回复里的文件路径点一下，就在文件面板的多标签查看器里打开';
           list2: '一键打开服务端会话的工作目录和记录';
+          list3: '文件面板可以输入路径前往，Windows 上能进其他盘';
         };
       };
       schedules: {
@@ -2015,7 +2079,7 @@ export type Resources = {
       devices: {
         title: '多台电脑';
         lead: '登录同一个服务端的每台电脑，都列在“其他设备”下。';
-        words: '其他设备 多台 另一台 电脑 移动 离线 在线 分叉 新建 项目';
+        words: '其他设备 多台 另一台 电脑 移动 离线 在线 分叉 新建 项目 起名 重命名 改名 别名 主机名';
         blocks: {
           list1: readonly [
             '**接入**：在另一台电脑上装图形客户端，登录同一个服务端。没有图形界面的机器用 [ccdt online](#always-online)。',
@@ -2039,9 +2103,16 @@ export type Resources = {
               },
             ];
           };
+          names: '给电脑起名';
+          namesList: readonly [
+            '**在哪里改**：在侧栏里右键那台电脑（或点它的 ⋯）选“重命名”，或在“设置 → 设备名称”里改；终端里用 `ccdt devices rename <电脑> <名字>`。留空恢复为主机名。',
+            '**谁跟着改**：各个窗口、手机和 `ccdt` 都显示这个名字，鼠标停在侧栏的电脑名上能看到它的主机名。Claude 也知道这个名字，说“在书房那台上跑一下测试”就行。',
+            '**不变的**：Claude 连接它用的主机名（如 `device-laptop-7q2`）在它第一次连上时定下，改名、换主机名都不变，以前对话里写下的路径照样能打开。名字不能和别的电脑重复；服务器本身的名字在[服务端标识](#background)里改。',
+          ];
         };
         news: {
           list2: '在另一台电脑的项目里开会话，或把会话移过去';
+          names: '给电脑起个好认的名字，各个窗口、ccdt 和 Claude 都用它';
         };
       };
       'remote-ops': {
@@ -2289,7 +2360,7 @@ export type Resources = {
       'built-in-browser': {
         title: '内置浏览器（实验性）';
         lead: '右侧面板里的一个完整浏览器：你自己能用，Claude 也能在里面打开网页、点击、填表。你看着它做，随时接手。';
-        words: '浏览器 网页 内置浏览器 browser 网站 点击 截图 登录 Cookie 导入 Chrome 站点 权限 接管 交还 指针 选取元素 自动化 MCP 本地开发 localhost';
+        words: '浏览器 网页 内置浏览器 browser 网站 点击 截图 登录 Cookie 导入 Chrome 站点 权限 接管 交还 指针 选取元素 自动化 MCP 本地开发 localhost 证书 HTTPS 不安全 自签 私密连接 HSTS 继续前往';
         blocks: {
           fig1: 'Claude 操作时：它的标签页单独一组、带机器人标记，正在操作的那个和底栏变成 Claude 的颜色，页面上有它的指针；右下角可以接管。';
           steps1: readonly [
@@ -2339,6 +2410,12 @@ export type Resources = {
             '**只存在这台电脑**：登录状态、历史和这些选择都不上传服务端；每个服务端连接各有一份，和你平时用的浏览器互不相干。',
           ];
           actions1: readonly ['打开站点与数据'];
+          certificates: '安全连接与证书';
+          certificatesList: readonly [
+            '**地址栏**：没有加密的网页显示灰色“不安全”，证书有问题的显示红色。点地址栏左边的盾牌，可以看连接是否安全和证书。',
+            '**证书不受信任时**：和 Chrome 一样先拦下。确认是自己的设备（如内网的自签证书）后，点“高级”里的“继续前往”，到程序退出为止有效，盾牌菜单里可以“重新启用警告”。证书被吊销、网站使用 HSTS 时不能继续。',
+            '**只有你能放行**：Claude 打不开被拦下的网页，会请你决定。',
+          ];
           import: '从 Chrome 导入登录状态';
           steps2: readonly [
             {
@@ -2395,6 +2472,9 @@ export type Resources = {
             '**同名时内置的优先**：在“MCP（这台电脑）”里另配了叫 `browser` 的服务时，内置浏览器开着它就不接入。',
             '**如实报告自己**：浏览器默认不把自己装成别的浏览器，个别网站可能因此拒绝在这里登录。调试页面时让 Claude 模拟别的设备，只影响那个页面。',
           ];
+        };
+        news: {
+          certificates: '证书有问题时和 Chrome 一样警告，确认后可以继续前往；地址栏可以看连接是否安全和证书';
         };
       };
       'always-online': {
@@ -2505,6 +2585,7 @@ export type Resources = {
               readonly ['`ccdt -r`', '从这个项目的会话里选一个'],
               readonly ['`ccdt new`', '新建会话'],
               readonly ['`ccdt usage`', '额度与调用统计；`--here` 只看这台电脑'],
+              readonly ['`ccdt devices`', '各台电脑的名字和主机名；`rename` 给电脑起名'],
               readonly ['`ccdt config`', '查看和修改设置'],
               readonly ['`ccdt upgrade`', '升级服务端和 ccdt'],
             ];
@@ -3124,7 +3205,7 @@ export type Resources = {
             '**多个服务端**：每个服务端一个窗口，凭据、草稿和定时任务各自保存。',
           ];
           identity: '分清几个服务端';
-          p3: '在[设置 › 服务端标识](settings:identity)给服务端起名、选颜色和图标。标识存在服务端，所有客户端（包括浏览器和手机）和 ccdt 显示的都一样：窗口顶上一条它的颜色，左栏最上面是它的图标，ccdt 终端的标签页标题前带上它的名字。点左栏的图标，可以切到其他服务端的窗口，或登录新的服务端。';
+          p3: '在[设置 › 设备名称](settings:identity)给服务端起名、选颜色和图标。标识存在服务端，所有客户端（包括浏览器和手机）和 ccdt 显示的都一样：窗口顶上一条它的颜色，左栏最上面是它的图标，ccdt 终端的标签页标题前带上它的名字。点左栏的图标，可以切到其他服务端的窗口，或登录新的服务端。';
           actions1: readonly ['通知设置', '插件设置'];
           push: '推送到手机';
           p1: '不在电脑前时，用[插件](#plugins)把审批、提问、完成推送到手机。插件在服务端运行，所有设备共用；你正在电脑前看着的会话不推送。每个插件推哪些事，可在它的设置里逐个关掉。';
@@ -3621,6 +3702,9 @@ export type Resources = {
       notReadyShort: '本机的执行通道尚未就绪。';
       otherOffline: '设备“{{name}}”不在线。它连上服务后才能在这里操作它的会话；也可以把会话接到本机或分叉到本机。';
       otherNotReady: '设备“{{name}}”的执行通道尚未就绪，请稍候再试。';
+      nameTaken: '已有电脑叫“{{name}}”，换一个名字。';
+      notKnown: '服务端不知道这台电脑。';
+      serverName: '服务器不在这里改名；服务端的名称、颜色和图标在“设置 › 设备名称”的“服务端”里设置。';
     };
     capacity_other: '服务端同时最多进行 {{count}} 个运行或终端（按服务器内存估算，可用 PROXY_MAX_RUNS 调整）。请等其他任务结束后再试。';
     memory: '服务器可用内存只剩 {{free}} MB，不够再开一个 Claude Code。请等其他任务结束后再试。';
@@ -4214,6 +4298,8 @@ export type Resources = {
       renameHint: '只改名字，不改动文件夹 <code>{{path}}</code>；留空恢复文件夹名。';
       pathHere: '这台电脑上的项目目录';
       rename: '修改显示名称';
+      moveUp: '上移';
+      moveDown: '下移';
       changeFolder: '更改文件夹…';
       openFolder: '打开文件夹';
       remove: '移除项目';
@@ -4769,8 +4855,8 @@ export type Resources = {
         words: '订阅 用量 额度 周期统计 重置 自动读取额度';
       };
       identity: {
-        name: '服务端标识';
-        words: '名称 颜色 图标 头像 标识 区分 多个服务端 多开 容器 窗口 标题 ccdt 终端 标签页';
+        name: '设备名称';
+        words: '服务端标识 名称 颜色 图标 头像 标识 区分 多个服务端 多开 容器 窗口 标题 ccdt 终端 标签页 设备名称 电脑 名字 别名 重命名 改名 主机名 Claude ssh';
       };
     };
     scope: {
@@ -5238,6 +5324,7 @@ export type Resources = {
       badgeHint: '最多 3 个字符';
     };
     identity: {
+      heading: '服务端';
       intro: '同时用着几个服务端时，用名称、颜色和图标区分它们：窗口左上角、顶部色条、窗口标题和 ccdt 终端的标签页都会显示。';
       name: '名称';
       namePlaceholder: '如：M2-开发';
@@ -5259,6 +5346,18 @@ export type Resources = {
       previewWhere: '窗口左上角';
       save: '保存';
       clear: '清除标识';
+    };
+    devices: {
+      heading: '电脑';
+      intro: '给电脑起个好认的名字，各个窗口、ccdt 和 Claude 都用它。主机名照旧显示在旁边，Claude 连接它用的主机名不变。';
+      thisComputer: '{{name}}（这台电脑）';
+      hostname: '主机名 {{name}}';
+      host: 'Claude 用 {{host}} 连接';
+      rename: '重命名';
+      renameOf: '重命名“{{name}}”';
+      renameTitle: '设备名称';
+      name: '名字';
+      renameHint: '留空恢复为主机名 {{hostname}}。Claude 连接它用的主机名不变，以前对话里写的照样有效。';
     };
   };
 };
@@ -5601,6 +5700,34 @@ export type Messages = {
   'browser:settings.fullProtocol': Record<string, never>;
   'browser:settings.fullProtocolDetail': Record<string, never>;
   'browser:settings.risk': Record<string, never>;
+  'browser:security.secure': Record<string, never>;
+  'browser:security.plain': Record<string, never>;
+  'browser:security.refused': Record<string, never>;
+  'browser:security.passed': Record<string, never>;
+  'browser:security.warnAgain': Record<string, never>;
+  'browser:security.notSecure': Record<string, never>;
+  'browser:certificate.title': Record<string, never>;
+  'browser:certificate.risk': { host: Value };
+  'browser:certificate.advanced': Record<string, never>;
+  'browser:certificate.hide': Record<string, never>;
+  'browser:certificate.back': Record<string, never>;
+  'browser:certificate.reload': Record<string, never>;
+  'browser:certificate.why.authority': { host: Value };
+  'browser:certificate.why.name': { host: Value };
+  'browser:certificate.why.date': { host: Value };
+  'browser:certificate.why.revoked': { host: Value };
+  'browser:certificate.why.other': { host: Value };
+  'browser:certificate.proceed': { host: Value };
+  'browser:certificate.strict': { host: Value };
+  'browser:certificate.dialog': { host: Value };
+  'browser:certificate.unknown': Record<string, never>;
+  'browser:certificate.valid': Record<string, never>;
+  'browser:certificate.invalid': Record<string, never>;
+  'browser:certificate.subject': Record<string, never>;
+  'browser:certificate.issuer': Record<string, never>;
+  'browser:certificate.validity': Record<string, never>;
+  'browser:certificate.fingerprint': Record<string, never>;
+  'browser:certificate.named': { name: Value; organization: Value };
   'cli:help.main': Record<string, never>;
   'cli:help.agents': Record<string, never>;
   'cli:cancelled': Record<string, never>;
@@ -5967,6 +6094,18 @@ export type Messages = {
   'cli:memory.sessionShared': { projects: Value };
   'cli:memory.sessionChosen': { project: Value; id: Value };
   'cli:memory.separator': Record<string, never>;
+  'cli:devices.usage': Record<string, never>;
+  'cli:devices.unknown': { action: Value };
+  'cli:devices.none': Record<string, never>;
+  'cli:devices.here': { name: Value };
+  'cli:devices.hostname': { name: Value };
+  'cli:devices.online': Record<string, never>;
+  'cli:devices.offline': Record<string, never>;
+  'cli:devices.renameNeeded': Record<string, never>;
+  'cli:devices.noMatch': { ref: Value };
+  'cli:devices.ambiguous': { ref: Value };
+  'cli:devices.renamed': { name: Value; hostname: Value };
+  'cli:devices.reset': { hostname: Value };
   'cli:account.inUse': { what: Value };
   'cli:account.subscription': Record<string, never>;
   'cli:account.apiKeyBilled': Record<string, never>;
@@ -6432,6 +6571,13 @@ export type Messages = {
   'files:close': Record<string, never>;
   'files:current': Record<string, never>;
   'files:up': Record<string, never>;
+  'files:drives': Record<string, never>;
+  'files:pathBox.open': Record<string, never>;
+  'files:pathBox.label': Record<string, never>;
+  'files:pathBox.hint': Record<string, never>;
+  'files:pathBox.hintWindows': Record<string, never>;
+  'files:pathBox.whole': Record<string, never>;
+  'files:pathBox.wholeWindows': Record<string, never>;
   'files:folders.work': Record<string, never>;
   'files:folders.records': Record<string, never>;
   'files:folders.noRecords': Record<string, never>;
@@ -6735,10 +6881,15 @@ export type Messages = {
   'help:articles.files.blocks.list1.2': Record<string, never>;
   'help:articles.files.blocks.list2.0': Record<string, never>;
   'help:articles.files.blocks.list2.1': Record<string, never>;
+  'help:articles.files.blocks.list3.0': Record<string, never>;
+  'help:articles.files.blocks.list3.1': Record<string, never>;
+  'help:articles.files.blocks.pathFigure': Record<string, never>;
+  'help:articles.files.blocks.pathActions.0': Record<string, never>;
   'help:articles.files.blocks.prompts1.title': Record<string, never>;
   'help:articles.files.blocks.prompts1.items.0.text': Record<string, never>;
   'help:articles.files.news.list1': Record<string, never>;
   'help:articles.files.news.list2': Record<string, never>;
+  'help:articles.files.news.list3': Record<string, never>;
   'help:articles.schedules.title': Record<string, never>;
   'help:articles.schedules.lead': Record<string, never>;
   'help:articles.schedules.words': Record<string, never>;
@@ -6769,7 +6920,12 @@ export type Messages = {
   'help:articles.devices.blocks.list3.0': Record<string, never>;
   'help:articles.devices.blocks.list3.1': Record<string, never>;
   'help:articles.devices.blocks.prompts1.items.0.text': Record<string, never>;
+  'help:articles.devices.blocks.names': Record<string, never>;
+  'help:articles.devices.blocks.namesList.0': Record<string, never>;
+  'help:articles.devices.blocks.namesList.1': Record<string, never>;
+  'help:articles.devices.blocks.namesList.2': Record<string, never>;
   'help:articles.devices.news.list2': Record<string, never>;
+  'help:articles.devices.news.names': Record<string, never>;
   'help:articles.remote-ops.title': Record<string, never>;
   'help:articles.remote-ops.lead': Record<string, never>;
   'help:articles.remote-ops.words': Record<string, never>;
@@ -6926,6 +7082,10 @@ export type Messages = {
   'help:articles.built-in-browser.blocks.list2.4': Record<string, never>;
   'help:articles.built-in-browser.blocks.list2.5': Record<string, never>;
   'help:articles.built-in-browser.blocks.actions1.0': Record<string, never>;
+  'help:articles.built-in-browser.blocks.certificates': Record<string, never>;
+  'help:articles.built-in-browser.blocks.certificatesList.0': Record<string, never>;
+  'help:articles.built-in-browser.blocks.certificatesList.1': Record<string, never>;
+  'help:articles.built-in-browser.blocks.certificatesList.2': Record<string, never>;
   'help:articles.built-in-browser.blocks.import': Record<string, never>;
   'help:articles.built-in-browser.blocks.steps2.0.title': Record<string, never>;
   'help:articles.built-in-browser.blocks.steps2.0.text': Record<string, never>;
@@ -6962,6 +7122,7 @@ export type Messages = {
   'help:articles.built-in-browser.blocks.list3.1': Record<string, never>;
   'help:articles.built-in-browser.blocks.list3.2': Record<string, never>;
   'help:articles.built-in-browser.blocks.list3.3': Record<string, never>;
+  'help:articles.built-in-browser.news.certificates': Record<string, never>;
   'help:articles.always-online.title': Record<string, never>;
   'help:articles.always-online.lead': Record<string, never>;
   'help:articles.always-online.words': Record<string, never>;
@@ -7023,6 +7184,8 @@ export type Messages = {
   'help:articles.ccdt.blocks.table1.rows.4.1': Record<string, never>;
   'help:articles.ccdt.blocks.table1.rows.5.0': Record<string, never>;
   'help:articles.ccdt.blocks.table1.rows.5.1': Record<string, never>;
+  'help:articles.ccdt.blocks.table1.rows.6.0': Record<string, never>;
+  'help:articles.ccdt.blocks.table1.rows.6.1': Record<string, never>;
   'help:articles.ccdt.blocks.list1.0': Record<string, never>;
   'help:articles.ccdt.news.list1': Record<string, never>;
   'help:articles.ccdt.news.note1': Record<string, never>;
@@ -7767,6 +7930,9 @@ export type Messages = {
   'service:device.notReadyShort': Record<string, never>;
   'service:device.otherOffline': { name: Value };
   'service:device.otherNotReady': { name: Value };
+  'service:device.nameTaken': { name: Value };
+  'service:device.notKnown': Record<string, never>;
+  'service:device.serverName': Record<string, never>;
   'service:capacity': { count: number };
   'service:memory': { free: Value };
   'service:simulation.noAccount': Record<string, never>;
@@ -8228,6 +8394,8 @@ export type Messages = {
   'session:project.renameHint': { path: Value };
   'session:project.pathHere': Record<string, never>;
   'session:project.rename': Record<string, never>;
+  'session:project.moveUp': Record<string, never>;
+  'session:project.moveDown': Record<string, never>;
   'session:project.changeFolder': Record<string, never>;
   'session:project.openFolder': Record<string, never>;
   'session:project.remove': Record<string, never>;
@@ -8976,6 +9144,7 @@ export type Messages = {
   'settings:install.badge': Record<string, never>;
   'settings:install.badgeText': Record<string, never>;
   'settings:install.badgeHint': Record<string, never>;
+  'settings:identity.heading': Record<string, never>;
   'settings:identity.intro': Record<string, never>;
   'settings:identity.name': Record<string, never>;
   'settings:identity.namePlaceholder': Record<string, never>;
@@ -8995,4 +9164,14 @@ export type Messages = {
   'settings:identity.previewWhere': Record<string, never>;
   'settings:identity.save': Record<string, never>;
   'settings:identity.clear': Record<string, never>;
+  'settings:devices.heading': Record<string, never>;
+  'settings:devices.intro': Record<string, never>;
+  'settings:devices.thisComputer': { name: Value };
+  'settings:devices.hostname': { name: Value };
+  'settings:devices.host': { host: Value };
+  'settings:devices.rename': Record<string, never>;
+  'settings:devices.renameOf': { name: Value };
+  'settings:devices.renameTitle': Record<string, never>;
+  'settings:devices.name': Record<string, never>;
+  'settings:devices.renameHint': { hostname: Value };
 };

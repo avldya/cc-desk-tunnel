@@ -42,6 +42,7 @@ assert.equal(
   'ImageBuild model differs from the Dockerfile',
 );
 const baseline = {
+  Directory: 'Invariant CurrentSnapshot is violated',
   QueueDelivery: 'Invariant DraftPreserved is violated',
   TerminalDispatch: 'Invariant LiveScreenAtWrite is violated',
   TerminalCommands: 'Invariant EnterAtPromptOnly is violated',
@@ -92,7 +93,6 @@ function check(name, cwd, negative) {
   if (negative) {
     evidence.counterexamples.push({ name, expected: negative });
     if (process.argv[3]) {
-      mkdirSync(join(out, 'counterexamples'), { recursive: true });
       const start = result.stdout.indexOf('Error: ');
       writeFileSync(
         join(out, 'counterexamples', name + '.txt'),
@@ -104,7 +104,13 @@ function check(name, cwd, negative) {
   return Number(stats?.[2] ?? 0);
 }
 try {
-  const existing = spawnSync(process.execPath, [join(dir, 'check.mjs'), jar], {
+  const args = [join(dir, 'check.mjs'), jar];
+  if (process.argv[3]) {
+    const traces = join(out, 'counterexamples');
+    mkdirSync(traces);
+    args.push(traces);
+  }
+  const existing = spawnSync(process.execPath, args, {
     encoding: 'utf8',
     windowsHide: true,
   });
@@ -115,7 +121,29 @@ try {
   ))
     evidence.domain.push({ name: m[1], states: Number(m[3]), generatedStates: Number(m[2]) });
   if (existing.status !== 0) throw existing.error ?? Error('Domain model check failed');
+  assert.deepEqual(
+    evidence.domain.map(({ name }) => name + '.cfg'),
+    readdirSync(dir)
+      .filter((file) => file.endsWith('.cfg'))
+      .sort(),
+    'Missing completed domain model statistics',
+  );
+  assert.match(
+    existing.stdout,
+    /^PluginQueue baseline: confirmed WaitersReachable counterexample\./m,
+  );
+  evidence.counterexamples.push({
+    name: 'PluginQueue',
+    expected: 'Invariant WaitersReachable is violated',
+  });
   for (const [name, negative] of Object.entries(baseline)) check(name, dir, negative);
+  assert.deepEqual(
+    evidence.counterexamples.map(({ name }) => name + '.cfg').sort(),
+    readdirSync(join(dir, 'baseline'))
+      .filter((file) => file.endsWith('.cfg'))
+      .sort(),
+    'Missing counterexample for a baseline configuration',
+  );
   const graph = generate(out);
   let states = 0;
   for (const name of graph.chunks) states += check(name, out);

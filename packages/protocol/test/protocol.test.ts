@@ -119,8 +119,35 @@ test('protocol validates UTF-8 text, IDs and bounded input', () => {
 });
 
 test('the protocol history ends with the current version', () => {
+  assert.equal(PROTOCOL_HISTORY['0.3.30'], 36);
+  assert.equal(PROTOCOL_HISTORY['0.3.31'], 37);
   assert.equal(Object.values(PROTOCOL_HISTORY).at(-1), PROTOCOL_VERSION);
 });
+
+test('device aliases and project order are bounded and cannot supply routing fields', () => {
+  const requestId = randomUUID();
+  const deviceId = randomUUID();
+  const rename = { type: 'device.rename', requestId, deviceId, name: '  书房  ' };
+  assert.deepEqual(commandSchema.parse(rename), { ...rename, name: '书房' });
+  assert.deepEqual(commandSchema.parse({ ...rename, name: '  ' }), { ...rename, name: '' });
+  for (const invalid of [
+    { name: 'a\nb' },
+    { name: 'a\u0085b' },
+    { name: 'x'.repeat(41) },
+    { deviceId: undefined },
+    { hostname: 'spoofed' },
+    { host: 'spoofed' },
+  ])
+    assert.equal(commandSchema.safeParse({ ...rename, ...invalid }).success, false);
+
+  const order = { type: 'project.order', requestId, paths: ['  /work  '] };
+  assert.deepEqual(commandSchema.parse(order), { ...order, paths: ['/work'] });
+  assert.ok(commandSchema.safeParse({ ...order, deviceId, paths: [] }).success);
+  for (const paths of [[' '], ['x'.repeat(2049)], Array(1001).fill('/work')])
+    assert.equal(commandSchema.safeParse({ ...order, paths }).success, false);
+  assert.equal(commandSchema.safeParse({ ...order, host: 'spoofed' }).success, false);
+});
+
 test('authentication version and event ordering are explicit', () => {
   const auth = {
     type: 'auth',
